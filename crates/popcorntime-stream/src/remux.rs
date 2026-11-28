@@ -189,7 +189,11 @@ pub fn ffmpeg_args(input: &str, out_dir: &Path, plan: &Plan, start_at: f64) -> V
   if let Some(ai) = plan.audio_index {
     a.extend(["-map".into(), format!("0:{ai}")]);
   }
-  if plan.copy_video {
+  // Copying the picture is only safe from the very start. Resuming mid-file,
+  // MKV has no decode times for B-frames: the frames after the cut get made-up
+  // timestamps and Apple's player shifts the sound (+894 ms measured). So a
+  // resume re-encodes the picture on the Mac's video chip (~6x real time).
+  if plan.copy_video && start_at <= 0.0 {
     a.extend(["-c:v".into(), "copy".into()]);
     if plan.hevc {
       a.extend(["-tag:v".into(), "hvc1".into()]);
@@ -238,57 +242,6 @@ pub fn ffmpeg_args(input: &str, out_dir: &Path, plan: &Plan, start_at: f64) -> V
   a
 }
 
-/// Latest keyframe at or before `t` from `ffprobe -show_entries
-/// packet=pts_time,flags -of csv=p=0` output ("12.345,K__" per packet).
-pub fn keyframe_before(csv: &str, t: f64) -> Option<f64> {
-  csv
-    .lines()
-    .filter_map(|l| {
-      let mut p = l.split(',');
-      let pts: f64 = p.next()?.trim().parse().ok()?;
-      p.next()?.starts_with('K').then_some(pts)
-    })
-    .filter(|&pts| pts <= t + 0.001)
-    .fold(None, |best: Option<f64>, pts| {
-      Some(best.map_or(pts, |b| b.max(pts)))
-    })
-}
-
-/// Copied video can only start on a keyframe. If ffmpeg is told to start
-/// anywhere else, the video begins at the keyframe *before* while the audio
-/// begins exactly at the asked second — the sound ends up ahead of the lips
-/// (2.3 s on MobLand). Starting exactly on a keyframe keeps them together.
-async fn video_keyframe_before(
-  ffprobe: &Path,
-  input: &str,
-  video_index: u32,
-  t: f64,
-) -> Option<f64> {
-  let out = tokio::time::timeout(
-    PROBE_TIMEOUT,
-    Command::new(ffprobe)
-      .args([
-        "-v",
-        "error",
-        "-read_intervals",
-        &format!("{:.3}%{:.3}", (t - 15.0).max(0.0), t + 0.5),
-        "-select_streams",
-        &video_index.to_string(),
-        "-show_entries",
-        "packet=pts_time,flags",
-        "-of",
-        "csv=p=0",
-        input,
-      ])
-      .kill_on_drop(true)
-      .output(),
-  )
-  .await
-  .ok()?
-  .ok()?;
-  keyframe_before(&String::from_utf8_lossy(&out.stdout), t)
-}
-
 pub struct Remux {
   child: Child,
   offset: f64,
@@ -334,17 +287,6 @@ impl Remux {
       0.0
     } else {
       start_at.max(0.0)
-    };
-    let start_at = if plan.copy_video && start_at > 0.0 {
-      match video_keyframe_before(&ffprobe, input, plan.video_index, start_at).await {
-        Some(k) => k,
-        None => {
-          tracing::warn!(start_at, "no keyframe found before the resume point");
-          start_at
-        }
-      }
-    } else {
-      start_at
     };
     tokio::fs::create_dir_all(out_dir).await?;
     let mut child = Command::new(&ffmpeg)
@@ -603,94 +545,18 @@ mod tests {
   }
 
   #[test]
-  fn finds_the_keyframe_before_the_resume_point() {
-    let csv = "1548.215,K__\n1549.000,___\n1556.723,K__\n1560.100,___\n1562.300,K__\n";
-    assert_eq!(keyframe_before(csv, 1561.3), Some(1556.723));
-    assert_eq!(keyframe_before(csv, 1556.723), Some(1556.723));
-    assert_eq!(keyframe_before(csv, 1500.0), None);
-    assert_eq!(keyframe_before("", 10.0), None);
-  }
-
-  /// Real ffmpeg: resume mid-GOP and check sound and picture start together.
-  #[tokio::test]
-  async fn resume_keeps_audio_and_video_in_sync() {
-    let (Some(ffmpeg), Some(ffprobe)) = (find_tool("ffmpeg"), find_tool("ffprobe")) else {
-      eprintln!("ffmpeg not installed, skipping");
-      return;
-    };
-    let dir = std::env::temp_dir().join(format!("pt-sync-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let src = dir.join("src.mkv");
-    // keyframe every 5 s, AC-3 audio (gets converted to AAC like E-AC-3 would)
-    let ok = std::process::Command::new(&ffmpeg)
-      .args([
-        "-v",
-        "error",
-        "-f",
-        "lavfi",
-        "-i",
-        "testsrc2=size=320x180:rate=24",
-        "-f",
-        "lavfi",
-        "-i",
-        "sine=frequency=440:sample_rate=48000",
-        "-t",
-        "40",
-        "-c:v",
-        "libx264",
-        "-g",
-        "120",
-        "-keyint_min",
-        "120",
-        "-sc_threshold",
-        "0",
-        "-c:a",
-        "ac3",
-        "-y",
-      ])
-      .arg(&src)
-      .status()
-      .unwrap();
-    assert!(ok.success());
-    let out = dir.join("hls");
-    let remux = Remux::start(src.to_str().unwrap(), &out, 13.0)
-      .await
-      .unwrap();
-    assert!(
-      (remux.offset() - 10.0).abs() < 0.05,
-      "offset {}",
-      remux.offset()
+  fn resuming_reencodes_the_picture_but_the_start_copies_it() {
+    let p = probe(
+      r#"{"streams":[{"index":0,"codec_type":"video","codec_name":"hevc"},{"index":1,"codec_type":"audio","codec_name":"eac3"}]}"#,
     );
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    let first = dir.join("first.mp4");
-    let mut bytes = std::fs::read(out.join("init.mp4")).unwrap();
-    bytes.extend(std::fs::read(out.join("seg00000.m4s")).unwrap());
-    std::fs::write(&first, bytes).unwrap();
-    let probe = std::process::Command::new(&ffprobe)
-      .args([
-        "-v",
-        "error",
-        "-show_entries",
-        "stream=codec_type,start_time",
-        "-of",
-        "csv=p=0",
-      ])
-      .arg(&first)
-      .output()
-      .unwrap();
-    let text = String::from_utf8_lossy(&probe.stdout).to_string();
-    let starts: Vec<f64> = text
-      .lines()
-      .filter_map(|l| l.split(',').nth(1)?.trim().parse().ok())
-      .collect();
-    assert_eq!(starts.len(), 2, "{text}");
-    assert!(
-      (starts[0] - starts[1]).abs() < 0.1,
-      "audio/video start apart: {text}"
-    );
-    remux.kill().await;
-    let _ = std::fs::remove_dir_all(dir);
+    let plan = plan(&p).unwrap();
+    assert!(plan.copy_video);
+    let start = ffmpeg_args("http://x/f.mkv", Path::new("/tmp/h"), &plan, 0.0).join(" ");
+    assert!(start.contains("-c:v copy -tag:v hvc1"));
+    let resume = ffmpeg_args("http://x/f.mkv", Path::new("/tmp/h"), &plan, 1806.0).join(" ");
+    assert!(resume.contains("-ss 1806.000"));
+    assert!(resume.contains("-c:v h264_videotoolbox"));
+    assert!(!resume.contains("-c:v copy"));
   }
 
   #[test]
