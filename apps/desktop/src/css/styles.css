@@ -28,3 +28,21 @@
 		display: inline;
 	}
 }
+
+/*
+ * Native video (mpv) is drawn by the app UNDER the page: while it plays, the
+ * page is see-through and only the player is visible on top of the video.
+ */
+html.pt-native-video,
+html.pt-native-video body,
+html.pt-native-video #root {
+	/* biome-ignore lint/complexity/noImportantStyles: must beat the UI body background */
+	background: transparent !important;
+}
+html.pt-native-video body * {
+	visibility: hidden;
+}
+html.pt-native-video [data-pt-player],
+html.pt-native-video [data-pt-player] * {
+	visibility: visible;
+}

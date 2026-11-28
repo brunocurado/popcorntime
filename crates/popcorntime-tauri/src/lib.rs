@@ -3,6 +3,7 @@ pub mod error;
 pub mod event;
 pub mod graphql;
 pub mod logs;
+pub mod mpv;
 pub mod session;
 pub mod settings;
 pub mod stream;

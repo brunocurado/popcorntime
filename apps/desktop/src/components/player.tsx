@@ -3,6 +3,8 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Controls } from "@/components/player-controls";
 import { formatClock, type ProgressKind, saveProgress } from "@/lib/library";
+import { MpvVideo } from "@/lib/mpv-video";
+import { mpvAvailable, mpvClose, mpvOpen, mpvSet } from "@/tauri/mpv";
 import {
 	type FileHint,
 	openInVlc,
@@ -95,8 +97,9 @@ function applyCues(
 	offset: number
 ) {
 	if (!video || typeof video.addTextTrack !== "function" || typeof VTTCue === "undefined") return;
-	if (!trackRef.current) trackRef.current = video.addTextTrack("subtitles", "Subtitles");
+	if (!trackRef.current) trackRef.current = video.addTextTrack("subtitles", "Subtitles") ?? null;
 	const track = trackRef.current;
+	if (!track) return;
 	for (const cue of Array.from(track.cues ?? [])) track.removeCue(cue);
 	if (!vtt) {
 		track.mode = "disabled";
@@ -110,9 +113,14 @@ function applyCues(
 	track.mode = "showing";
 }
 
+/** Page class while the native video shows through (see styles.css). */
+export const NATIVE_CLASS = "pt-native-video";
+
 /**
- * Full-window player: streams the torrent through the local engine, plays
- * mp4/mov/webm directly and mkv/avi through the ffmpeg HLS remux, offers VLC
+ * Full-window player: streams the torrent through the local engine and plays
+ * it in the native mpv video when libmpv is installed (anything: mkv, HEVC,
+ * DTS — no conversion). Without mpv, or if mpv fails on a file, mp4/mov/webm
+ * play in <video> and mkv/avi go through the ffmpeg HLS remux. Offers VLC
  * as a fallback, overlays OpenSubtitles tracks, remembers where you stopped
  * and rolls on to the next episode.
  */
@@ -155,6 +163,12 @@ export function Player({
 	const [translateNote, setTranslateNote] = useState<string | null>(null);
 	// bumping this restarts the stream (used by "start over" on remuxed files)
 	const [restart, setRestart] = useState<{ key: string; n: number }>({ key: "", n: 0 });
+	// native mpv video for this stream (null while asking); off after a failure
+	const [native, setNative] = useState<boolean | null>(null);
+	const [nativeFailed, setNativeFailed] = useState(false);
+	const [cueText, setCueText] = useState<string | null>(null);
+	const topBarRef = useRef<HTMLDivElement>(null);
+	const bottomBarRef = useRef<HTMLDivElement>(null);
 	/** where this stream starts: the resume point, or 0 after "start over" */
 	const startAt = restart.key === request.key ? 0 : (request.startAt ?? 0);
 	const idleTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -272,7 +286,13 @@ export function Player({
 		setWaitedOut(false);
 		setSkipWait(false);
 		trackRef.current = null;
-		streamPlay(request.magnet, request.hint, startAt)
+		setNative(null);
+		mpvAvailable()
+			.then(has => {
+				const direct = has && !nativeFailed;
+				if (!cancelled) setNative(direct);
+				return streamPlay(request.magnet, request.hint, startAt, direct);
+			})
 			.then(res => {
 				startedId = res.torrent_id;
 				if (cancelled) {
@@ -291,7 +311,39 @@ export function Player({
 			// only stops if nothing newer started meanwhile
 			if (startedId !== null) void streamStop(startedId);
 		};
-	}, [request.magnet, request.key, restart.n]);
+	}, [request.magnet, request.key, restart.n, nativeFailed]);
+
+	// Native video: mpv draws under the page; the adapter stands in for <video>.
+	useEffect(() => {
+		if (!info || !native) return;
+		const mv = new MpvVideo();
+		const el = mv as unknown as HTMLVideoElement;
+		let gone = false;
+		document.documentElement.classList.add(NATIVE_CLASS);
+		const onCue = () => setCueText(mv.activeCue);
+		const onFail = () => {
+			if (!gone) setNativeFailed(true);
+		};
+		mv.addEventListener("cuechange", onCue);
+		mv.addEventListener("error", onFail);
+		trackRef.current = null;
+		mpvOpen(info.url, startAt)
+			.then(() => {
+				if (!gone) attachVideo(el);
+			})
+			.catch(onFail);
+		return () => {
+			gone = true;
+			mv.removeEventListener("cuechange", onCue);
+			mv.removeEventListener("error", onFail);
+			mv.destroy();
+			attachVideo(null);
+			trackRef.current = null;
+			setCueText(null);
+			document.documentElement.classList.remove(NATIVE_CLASS);
+			void mpvClose().catch(() => {});
+		};
+	}, [info, native, startAt, attachVideo]);
 
 	// native files: jump to the saved position once metadata is in
 	const onLoadedMetadata = useCallback(() => {
@@ -310,7 +362,8 @@ export function Player({
 			return;
 		}
 		if (v && i && !i.remuxed && startAt > 0 && startAt < (duration() || Infinity) - 5) {
-			v.currentTime = startAt;
+			// mpv already opened the file at startAt
+			if (!(v instanceof MpvVideo)) v.currentTime = startAt;
 			setResumedAt(startAt);
 		}
 		applyCues(videoRef.current, trackRef, vtt, offset - (i?.remuxed ? i.time_offset : 0));
@@ -480,6 +533,32 @@ export function Player({
 		if (next) setCountdown(NEXT_COUNTDOWN);
 	}, [duration, persist, position, next]);
 
+	// the adapter has no JSX props: wire its events here
+	useEffect(() => {
+		if (!native || !videoEl) return;
+		videoEl.addEventListener("loadedmetadata", onLoadedMetadata);
+		videoEl.addEventListener("ended", onEnded);
+		return () => {
+			videoEl.removeEventListener("loadedmetadata", onLoadedMetadata);
+			videoEl.removeEventListener("ended", onEnded);
+		};
+	}, [native, videoEl, onLoadedMetadata, onEnded]);
+
+	// keep the picture between the top bar and the control bar
+	useEffect(() => {
+		if (!native || !videoEl) return;
+		const apply = () => {
+			const h = window.innerHeight || 1;
+			const top = hideChrome ? 0 : (topBarRef.current?.offsetHeight ?? 0) / h;
+			const bottom = hideChrome ? 0 : (bottomBarRef.current?.offsetHeight ?? 0) / h;
+			void mpvSet("video-margin-ratio-top", top.toFixed(4)).catch(() => {});
+			void mpvSet("video-margin-ratio-bottom", bottom.toFixed(4)).catch(() => {});
+		};
+		apply();
+		window.addEventListener("resize", apply);
+		return () => window.removeEventListener("resize", apply);
+	}, [native, videoEl, hideChrome]);
+
 	const nudge = useCallback((delta: number) => {
 		setOffset(o => Math.round((o + delta) * 10) / 10);
 	}, []);
@@ -499,7 +578,7 @@ export function Player({
 		});
 	}, []);
 
-	const playsHere = info?.in_app && info.play_url && !videoError;
+	const playsHere = native ? !!info && !nativeFailed : info?.in_app && info.play_url && !videoError;
 
 	// Hold playback until the subtitle is ready: a translation needs its first
 	// batch (≈ the first minutes); meanwhile the film keeps buffering.
@@ -534,7 +613,7 @@ export function Player({
 	// finished video while paused. Playing but stuck for a few seconds → reload
 	// the stream and come back to the same second.
 	useEffect(() => {
-		if (!info || !gateOpen) return;
+		if (!info || !gateOpen || native) return;
 		let last = -1;
 		let stuck = 0;
 		const id = setInterval(() => {
@@ -555,7 +634,7 @@ export function Player({
 			}
 		}, 1000);
 		return () => clearInterval(id);
-	}, [info, gateOpen]);
+	}, [info, gateOpen, native]);
 
 	const pct =
 		status && status.total_bytes > 0 ? (status.progress_bytes / status.total_bytes) * 100 : 0;
@@ -564,20 +643,30 @@ export function Player({
 		<div
 			role="dialog"
 			aria-label={`Playing ${request.title}`}
-			className="fixed inset-0 z-[100] flex flex-col bg-black text-white"
+			data-pt-player
+			className={`fixed inset-0 z-[100] flex flex-col text-white ${native ? "bg-transparent" : "bg-black"}`}
 			onDragOver={e => e.preventDefault()}
 			onDrop={onDrop}
 			onMouseMove={wake}
 			style={hideChrome ? { cursor: "none" } : undefined}
 		>
 			<div
-				className="flex flex-wrap items-center gap-2 p-3 text-sm transition-opacity duration-300"
+				ref={topBarRef}
+				className="flex flex-wrap items-center gap-2 bg-black p-3 text-sm transition-opacity duration-300"
 				style={hideChrome ? { opacity: 0, pointerEvents: "none" } : undefined}
 			>
 				<Button size="sm" variant="secondary" onClick={close}>
 					✕ Close
 				</Button>
 				<span className="mr-auto truncate font-medium">{request.title}</span>
+				{native && info && (
+					<span
+						className="rounded bg-white/10 px-2 py-0.5 text-xs text-white/70"
+						title={info.file_name}
+					>
+						leitor nativo (mpv)
+					</span>
+				)}
 				{info?.remuxed && (
 					<span
 						className="rounded bg-white/10 px-2 py-0.5 text-xs text-white/70"
@@ -655,13 +744,13 @@ export function Player({
 					{fullscreen ? "⤡ Exit fullscreen" : "⤢ Fullscreen"}
 				</Button>
 			</div>
-			{subError && <p className="px-3 text-xs text-red-400">{subError}</p>}
-			{translateNote && <p className="px-3 text-xs text-amber-300">{translateNote}</p>}
+			{subError && <p className="bg-black px-3 text-xs text-red-400">{subError}</p>}
+			{translateNote && <p className="bg-black px-3 text-xs text-amber-300">{translateNote}</p>}
 
 			<div className="relative flex min-h-0 flex-1 items-center justify-center">
 				{error && <p className="max-w-lg p-6 text-center text-red-400">{error}</p>}
 				{!error && !info && (
-					<div className="flex flex-col items-center gap-1 text-center">
+					<div className="absolute inset-0 flex flex-col items-center justify-center gap-1 bg-black text-center">
 						<p className="text-white/70">A ligar aos peers e a preparar o vídeo…</p>
 						{status && (
 							<p className="text-xs text-white/50">
@@ -670,7 +759,28 @@ export function Player({
 						)}
 					</div>
 				)}
-				{info && playsHere && (
+				{info && playsHere && native && (
+					// biome-ignore lint/a11y/noStaticElementInteractions: double-click = fullscreen, like the <video>
+					<div
+						data-testid="native-video"
+						className="absolute inset-0"
+						onDoubleClick={e => {
+							e.preventDefault();
+							toggleFullscreen();
+						}}
+					>
+						{gateOpen && cueText && (
+							<p
+								data-testid="native-cue"
+								className="absolute right-0 bottom-[6%] left-0 mx-auto w-fit max-w-[80%] whitespace-pre-line rounded bg-black/55 px-3 py-1 text-center text-[clamp(18px,2.6vw,40px)] leading-snug"
+								style={{ textShadow: "0 1px 3px #000" }}
+							>
+								{cueText}
+							</p>
+						)}
+					</div>
+				)}
+				{info && playsHere && !native && (
 					// biome-ignore lint/a11y/useMediaCaption: captions come from the subtitle picker
 					<video
 						ref={attachVideo}
@@ -695,7 +805,7 @@ export function Player({
 					/>
 				)}
 				{info && playsHere && !gateOpen && (
-					<div className="absolute inset-0 flex flex-col items-center justify-center gap-3 text-center">
+					<div className="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-black text-center">
 						<p className="text-lg">A preparar o filme com legenda em português…</p>
 						<ul className="flex flex-col gap-1 text-sm text-white/80">
 							<li>
@@ -776,17 +886,23 @@ export function Player({
 					</div>
 				)}
 			</div>
-			{info && playsHere && gateOpen && (
-				<Controls
-					video={videoEl}
-					duration={info.duration}
-					offset={info.remuxed ? info.time_offset : 0}
-					hidden={hideChrome}
-					onSeekNote={setSeekNote}
-					rewindWindow={info.remuxed ? REWIND_WINDOW : undefined}
-				/>
-			)}
-			{seekNote && <p className="px-4 pb-2 text-xs text-amber-300">{seekNote}</p>}
+			<div
+				ref={bottomBarRef}
+				className={native ? "bg-black" : undefined}
+				style={hideChrome ? { background: "transparent" } : undefined}
+			>
+				{info && playsHere && gateOpen && (
+					<Controls
+						video={videoEl}
+						duration={info.duration}
+						offset={info.remuxed ? info.time_offset : 0}
+						hidden={hideChrome}
+						onSeekNote={setSeekNote}
+						rewindWindow={info.remuxed ? REWIND_WINDOW : undefined}
+					/>
+				)}
+				{seekNote && <p className="px-4 pb-2 text-xs text-amber-300">{seekNote}</p>}
+			</div>
 		</div>
 	);
 }

@@ -260,6 +260,7 @@ impl StreamEngine {
     magnet: &str,
     hint: &FileHint,
     start_at: Option<f64>,
+    direct: bool,
   ) -> Result<StreamInfo> {
     self.stop().await?;
     let listed = self
@@ -328,7 +329,8 @@ impl StreamEngine {
       file_name: short,
       file_size: size as f64,
     };
-    if plays_in_app(&info.file_name) {
+    // `direct`: the native player (mpv) reads anything, no conversion
+    if direct || plays_in_app(&info.file_name) {
       info.play_url = Some(info.url.clone());
       info.in_app = true;
       return Ok(info);

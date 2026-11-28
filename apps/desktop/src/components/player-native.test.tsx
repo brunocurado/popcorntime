@@ -1,0 +1,149 @@
+import { clearMocks, mockIPC, mockWindows } from "@tauri-apps/api/mocks";
+import { act, render, screen } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { NATIVE_CLASS, Player, type PlayRequest } from "@/components/player";
+import { getProgress, resetLibrary } from "@/lib/library";
+import { resetMpvAvailable } from "@/tauri/mpv";
+
+const REQ: PlayRequest = {
+	key: "ep:tt31510819:2:1",
+	kind: "episode",
+	magnet: "magnet:?xt=urn:btih:abc",
+	title: "MobLand · S02E01",
+	imdbCode: "tt31510819",
+	season: 2,
+	episode: 1,
+	startAt: 1806,
+};
+const RAW = "http://127.0.0.1:5000/torrents/0/stream/0/MobLand.S02E01.x265.mkv";
+
+interface Call {
+	cmd: string;
+	args: Record<string, unknown>;
+}
+let calls: Call[] = [];
+let mpv: { time_pos: number; paused: boolean; no_video: boolean; eof: boolean };
+
+function mockNative() {
+	mockIPC((cmd, args) => {
+		calls.push({ cmd, args: (args ?? {}) as Record<string, unknown> });
+		if (cmd === "mpv_available") return true;
+		if (cmd === "stream_play") {
+			return {
+				torrent_id: 0,
+				file_index: 0,
+				file_name: "MobLand.S02E01.x265.mkv",
+				file_size: 5.8e8,
+				url: RAW,
+				play_url: RAW,
+				in_app: true,
+				remuxed: false,
+				time_offset: 0,
+				duration: 0,
+			};
+		}
+		if (cmd === "mpv_status") {
+			return {
+				time_pos: mpv.time_pos,
+				duration: 2934.5,
+				paused: mpv.paused,
+				eof: mpv.eof,
+				buffering: false,
+				cache_seconds: 60,
+				volume: 100,
+				muted: false,
+				no_video: mpv.no_video,
+			};
+		}
+		if (cmd === "mpv_set") {
+			const a = args as { name: string; value: string };
+			if (a.name === "pause") mpv.paused = a.value === "yes";
+			return null;
+		}
+		if (cmd === "subtitles_list") {
+			return [{ id: "1", lang: "por", label: "Português (PT)", url: "https://subs/1" }];
+		}
+		if (cmd === "subtitle_vtt") {
+			return "WEBVTT\n\n1\n00:30:06.000 --> 00:30:09.000\nOlá, Harry.\n";
+		}
+		return null;
+	});
+}
+
+const tick = async (ms: number) => {
+	await act(async () => {
+		await new Promise(r => setTimeout(r, ms));
+	});
+};
+
+beforeEach(() => {
+	calls = [];
+	mpv = { time_pos: 1806, paused: true, no_video: false, eof: false };
+	resetLibrary();
+	resetMpvAvailable();
+	mockWindows("main");
+	// jsdom has no VTTCue; WebKit does
+	(globalThis as { VTTCue?: unknown }).VTTCue = class {
+		constructor(
+			public startTime: number,
+			public endTime: number,
+			public text: string
+		) {}
+	};
+});
+
+afterEach(() => {
+	clearMocks();
+	document.documentElement.classList.remove(NATIVE_CLASS);
+});
+
+describe("Player with the native mpv video", () => {
+	it("streams without conversion, opens mpv at the resume point and draws subtitles over it", async () => {
+		mockNative();
+		const r = render(<Player request={REQ} onClose={() => {}} />);
+		await tick(50);
+		await tick(400);
+
+		expect(calls.find(c => c.cmd === "stream_play")?.args).toMatchObject({
+			direct: true,
+			startAt: 1806,
+		});
+		expect(calls.find(c => c.cmd === "mpv_open")?.args).toEqual({ url: RAW, start: 1806 });
+		expect(document.documentElement.classList.contains(NATIVE_CLASS)).toBe(true);
+		expect(document.querySelector("video")).toBeNull();
+		expect(screen.getByText("leitor nativo (mpv)")).toBeInTheDocument();
+
+		// subtitle ready → the gate opens and mpv is un-paused
+		await tick(300);
+		expect(
+			calls.some(c => c.cmd === "mpv_set" && c.args.name === "pause" && c.args.value === "no")
+		).toBe(true);
+		// the real length and position come from mpv
+		expect(screen.getByTestId("clock")).toHaveTextContent("30:06 / 48:54");
+		// the line at 30:06 is drawn by the page
+		expect(await screen.findByTestId("native-cue")).toHaveTextContent("Olá, Harry.");
+		// the picture sits between the bars
+		expect(calls.some(c => c.cmd === "mpv_set" && c.args.name === "video-margin-ratio-top")).toBe(
+			true
+		);
+
+		r.unmount();
+		await tick(20);
+		expect(calls.some(c => c.cmd === "mpv_close")).toBe(true);
+		expect(document.documentElement.classList.contains(NATIVE_CLASS)).toBe(false);
+		// progress was kept at the film position
+		expect(getProgress(REQ.key)?.position).toBeCloseTo(1806, 0);
+	});
+
+	it("falls back to the conversion when mpv finds no picture", async () => {
+		mockNative();
+		mpv.no_video = true;
+		const r = render(<Player request={REQ} onClose={() => {}} />);
+		await tick(50);
+		await tick(600);
+		const plays = calls.filter(c => c.cmd === "stream_play");
+		expect(plays.map(p => p.args.direct)).toEqual([true, false]);
+		expect(calls.some(c => c.cmd === "mpv_close")).toBe(true);
+		r.unmount();
+	});
+});

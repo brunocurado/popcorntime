@@ -78,13 +78,19 @@ pub async fn stream_play(
   magnet: String,
   hint: Option<FileHint>,
   start_at: Option<f64>,
+  direct: Option<bool>,
 ) -> Result<StreamInfo, Error> {
   let run = async {
     anyhow::ensure!(magnet.starts_with("magnet:?"), "not a magnet link");
     state
       .engine()
       .await?
-      .play(&magnet, &hint.unwrap_or_default(), start_at)
+      .play(
+        &magnet,
+        &hint.unwrap_or_default(),
+        start_at,
+        direct.unwrap_or(false),
+      )
       .await
   };
   run.await.map_err(Into::into)

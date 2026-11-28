@@ -32,6 +32,12 @@ fn main() {
       popcorntime_tauri::yts::episode_sources,
       popcorntime_tauri::yts::series_catalog,
       popcorntime_tauri::yts::series_meta,
+      popcorntime_tauri::mpv::mpv_available,
+      popcorntime_tauri::mpv::mpv_open,
+      popcorntime_tauri::mpv::mpv_close,
+      popcorntime_tauri::mpv::mpv_set,
+      popcorntime_tauri::mpv::mpv_seek,
+      popcorntime_tauri::mpv::mpv_status,
       popcorntime_tauri::stream::stream_play,
       popcorntime_tauri::stream::stream_stop,
       popcorntime_tauri::stream::stream_status,
@@ -117,6 +123,7 @@ fn main() {
 
           // in-app streaming (cache wiped now, on stop and on exit)
           app_handle.manage(popcorntime_tauri::stream::StreamState::new(&app_cache_dir));
+          app_handle.manage(popcorntime_tauri::mpv::MpvState::default());
 
           // settings service
           let settings_service = SettingsService::new(&config_dir)?;

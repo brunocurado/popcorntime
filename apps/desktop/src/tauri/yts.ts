@@ -307,12 +307,15 @@ export interface SubtitleTrack {
 export async function streamPlay(
 	magnet: string,
 	hint?: FileHint,
-	startAt?: number
+	startAt?: number,
+	/** native player: no conversion, play_url is the raw torrent stream */
+	direct = false
 ): Promise<StreamInfo> {
 	return (await invoke("stream_play", {
 		magnet,
 		hint: hint ?? null,
 		startAt: startAt && startAt > 0 ? startAt : null,
+		direct,
 	})) as StreamInfo;
 }
 

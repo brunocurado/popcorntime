@@ -4717,6 +4717,7 @@ name = "popcorntime-tauri"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "cc",
  "console-subscriber",
  "cynic",
  "futures-util",

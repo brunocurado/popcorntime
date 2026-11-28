@@ -15,6 +15,7 @@ test = false
 
 [build-dependencies]
 tauri-build = { workspace = true, features = [] }
+cc = "1"
 
 [dependencies]
 anyhow.workspace = true

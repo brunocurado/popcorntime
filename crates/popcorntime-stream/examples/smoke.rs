@@ -24,7 +24,7 @@ async fn main() -> anyhow::Result<()> {
   let start_at = std::env::var("SMOKE_START")
     .ok()
     .and_then(|v| v.parse().ok());
-  let info = engine.play(&magnet, &hint, start_at).await?;
+  let info = engine.play(&magnet, &hint, start_at, false).await?;
   println!("PLAY {:?} after {:?}", info, t0.elapsed());
   // first bytes + a seek near the end, like a player does
   let c = reqwest::Client::new();
