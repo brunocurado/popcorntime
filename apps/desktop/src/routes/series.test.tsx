@@ -185,14 +185,27 @@ describe("SeriesRoute", () => {
 			showTitle: "Breaking Bad",
 			season: 1,
 			episode: 2,
-			magnet: "magnet:?xt=urn:btih:aaaa",
+			magnet: "magnet:?xt=urn:btih:old-huge-release",
 			position: 754,
 			duration: 2800,
 		});
 		mockSeries();
 		const r = renderSeries();
 		expect(await screen.findByText("Continuar a ver")).toBeInTheDocument();
-		expect(screen.getByText("S01E02 · ▶ 12:34")).toBeInTheDocument();
+		const item = screen.getByText("S01E02 · ▶ 12:34");
+		expect(item).toBeInTheDocument();
+
+		// continuing picks again with today's rules, at the saved second
+		await act(async () => {
+			fireEvent.click(item);
+		});
+		await act(async () => {});
+		const play = calls.find(c => c.cmd === "stream_play");
+		expect(play?.args).toMatchObject({
+			magnet: "magnet:?xt=urn:btih:aaaa",
+			hint: { file_name: "Breaking.Bad.S01E02.1080p.mkv", season: 1, episode: 2 },
+		});
+		expect(JSON.stringify(play?.args)).toContain("754");
 		r.unmount();
 	});
 });

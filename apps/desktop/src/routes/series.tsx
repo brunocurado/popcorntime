@@ -438,7 +438,7 @@ export function SeriesRoute() {
 					.then(remember)
 					.catch(() => {});
 			}
-			setPlaying({
+			const saved: PlayRequest = {
 				key: p.key,
 				kind: "episode",
 				magnet: p.magnet,
@@ -451,7 +451,24 @@ export function SeriesRoute() {
 				episode: p.episode,
 				episodeTitle: p.episodeTitle,
 				startAt: resumePosition(p),
-			});
+			};
+			if (!p.season || !p.episode) {
+				setPlaying(saved);
+				return;
+			}
+			// pick again with today's rules (smaller files first) instead of
+			// re-downloading whatever release was saved; the saved one is the fallback
+			const ep: Episode = {
+				season: p.season,
+				episode: p.episode,
+				title: p.episodeTitle ?? "",
+				overview: "",
+				thumbnail: "",
+				released: "",
+			};
+			requestForEpisode({ id: p.imdb, name: p.showTitle ?? p.title, poster: p.poster ?? "" }, ep)
+				.then(req => setPlaying({ ...req, startAt: resumePosition(p) }))
+				.catch(() => setPlaying(saved));
 		},
 		[remember]
 	);
