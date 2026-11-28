@@ -1,4 +1,5 @@
 pub mod capabilities;
+pub mod drag;
 pub mod error;
 pub mod event;
 pub mod graphql;
