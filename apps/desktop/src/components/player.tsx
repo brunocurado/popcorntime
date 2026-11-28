@@ -1,6 +1,7 @@
 import { Button } from "@popcorntime/ui/components/button";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { Controls } from "@/components/player-controls";
 import { formatClock, type ProgressKind, saveProgress } from "@/lib/library";
 import {
 	type FileHint,
@@ -120,7 +121,13 @@ export function Player({
 	onClose: () => void;
 	next?: NextUp | null;
 }) {
-	const videoRef = useRef<HTMLVideoElement>(null);
+	const videoRef = useRef<HTMLVideoElement | null>(null);
+	const [videoEl, setVideoEl] = useState<HTMLVideoElement | null>(null);
+	const attachVideo = useCallback((el: HTMLVideoElement | null) => {
+		videoRef.current = el;
+		setVideoEl(el);
+	}, []);
+	const [seekNote, setSeekNote] = useState<string | null>(null);
 	const trackRef = useRef<TextTrack | null>(null);
 	const [info, setInfo] = useState<StreamInfo | null>(null);
 	const [error, setError] = useState<string | null>(null);
@@ -619,9 +626,8 @@ export function Player({
 				{info && playsHere && (
 					// biome-ignore lint/a11y/useMediaCaption: captions come from the subtitle picker
 					<video
-						ref={videoRef}
+						ref={attachVideo}
 						src={info.play_url ?? undefined}
-						controls={gateOpen}
 						preload="auto"
 						className="h-full w-full"
 						style={gateOpen ? undefined : { visibility: "hidden" }}
@@ -716,6 +722,16 @@ export function Player({
 					</div>
 				)}
 			</div>
+			{info && playsHere && gateOpen && (
+				<Controls
+					video={videoEl}
+					duration={info.duration}
+					offset={info.remuxed ? info.time_offset : 0}
+					hidden={hideChrome}
+					onSeekNote={setSeekNote}
+				/>
+			)}
+			{seekNote && <p className="px-4 pb-2 text-xs text-amber-300">{seekNote}</p>}
 		</div>
 	);
 }
