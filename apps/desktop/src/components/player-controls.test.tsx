@@ -55,4 +55,26 @@ describe("Controls", () => {
 		expect(v.currentTime).toBe(600); // film 20:00 = stream 10:00
 		r.unmount();
 	});
+
+	it("limits rewinding to what the remux still keeps", async () => {
+		const v = fakeVideo({ currentTime: 1800, seekableEnd: 2400, duration: Infinity });
+		const note = vi.fn();
+		const r = render(
+			<Controls
+				video={v}
+				duration={2934}
+				offset={0}
+				hidden={false}
+				onSeekNote={note}
+				rewindWindow={280}
+			/>
+		);
+		await act(async () => {});
+		fireEvent.change(screen.getByLabelText("Posição"), { target: { value: "60" } });
+		expect(v.currentTime).toBe(1520); // 30:00 − 4:40
+		expect(note).toHaveBeenLastCalledWith(
+			"Só dá para recuar até 25:20 (a conversão guarda os últimos 5 min)"
+		);
+		r.unmount();
+	});
 });

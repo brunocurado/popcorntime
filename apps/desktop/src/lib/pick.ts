@@ -17,6 +17,9 @@ export interface Candidate {
 
 /** Same cap the stream engine enforces per file. */
 export const CACHE_CAP_BYTES = 8 * 1024 ** 3;
+/** Comfortable sizes: an episode around 1 GB (x265/720p ≈ 0.5-0.9 GB), a film ~2.5 GB. */
+export const EPISODE_TARGET_BYTES = 1.1 * 1024 ** 3;
+export const MOVIE_TARGET_BYTES = 2.5 * 1024 ** 3;
 
 const UNITS: Record<string, number> = {
 	B: 1,
@@ -77,6 +80,11 @@ export function scoreCandidate(
 	// YTS: small mp4s that play without conversion, and its API caps seeds at 100
 	if (c.source === "YTS") score += 2;
 	if (bytes === null) score -= 0.5;
+	else {
+		// smaller wins: every extra "target" of size costs a lot
+		const ratio = bytes / (episode ? EPISODE_TARGET_BYTES : MOVIE_TARGET_BYTES);
+		score += ratio <= 1 ? 0.8 : -(ratio - 1) * 4;
+	}
 	if (episode) {
 		const tag = episodeTag(episode.season, episode.episode);
 		const own = text.toUpperCase().replace(/\s+/g, ".");

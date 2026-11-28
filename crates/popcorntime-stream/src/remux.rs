@@ -23,6 +23,51 @@ use tokio::process::{Child, Command};
 const PROBE_TIMEOUT: Duration = Duration::from_secs(240);
 const FIRST_SEGMENT_TIMEOUT: Duration = Duration::from_secs(240);
 const SEGMENT_SECONDS: u32 = 4;
+/// Converted segments kept behind the newest one the player asked for
+/// (75 × 4 s ≈ 5 min to rewind). Older ones are deleted: without this the
+/// converted copy grew as big as the film itself.
+pub const KEEP_SEGMENTS: u32 = 75;
+
+/// Newest segment index requested per stream id (fed by the HLS server).
+fn last_requested() -> &'static std::sync::Mutex<std::collections::HashMap<String, u32>> {
+  static LAST: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, u32>>> =
+    std::sync::OnceLock::new();
+  LAST.get_or_init(Default::default)
+}
+
+/// `/7/seg00123.m4s` → ("7", 123)
+pub fn segment_of(path: &str) -> Option<(String, u32)> {
+  let mut parts = path.trim_start_matches('/').split('/');
+  let id = parts.next()?;
+  let file = parts.next()?;
+  if parts.next().is_some() || id.is_empty() || !id.chars().all(|c| c.is_ascii_digit()) {
+    return None;
+  }
+  let n = file
+    .strip_prefix("seg")?
+    .strip_suffix(".m4s")?
+    .parse()
+    .ok()?;
+  Some((id.to_string(), n))
+}
+
+fn note_request(path: &str) {
+  if let Some((id, n)) = segment_of(path) {
+    let mut map = last_requested().lock().unwrap();
+    let e = map.entry(id).or_insert(n);
+    *e = (*e).max(n);
+  }
+}
+
+/// Delete `seg{from..}.m4s` up to `newest - keep` (exclusive); returns the
+/// next index to start from.
+pub fn prune_behind(dir: &Path, from: u32, newest: u32, keep: u32) -> u32 {
+  let upto = newest.saturating_sub(keep);
+  for n in from..upto {
+    let _ = std::fs::remove_file(dir.join(format!("seg{n:05}.m4s")));
+  }
+  upto.max(from)
+}
 
 /// ffmpeg/ffprobe from Homebrew (apps launched from Finder get a bare PATH).
 pub fn find_tool(name: &str) -> Option<PathBuf> {
@@ -197,6 +242,7 @@ pub struct Remux {
   child: Child,
   offset: f64,
   duration: f64,
+  stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Remux {
@@ -272,10 +318,29 @@ impl Remux {
       );
       tokio::time::sleep(Duration::from_millis(300)).await;
     }
+    // keep only the last few minutes of converted segments on disk
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let id = out_dir
+      .file_name()
+      .map(|n| n.to_string_lossy().to_string())
+      .unwrap_or_default();
+    last_requested().lock().unwrap().remove(&id);
+    let (dir, flag) = (out_dir.to_path_buf(), stop.clone());
+    tokio::spawn(async move {
+      let mut from = 0;
+      while !flag.load(std::sync::atomic::Ordering::Relaxed) {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let newest = last_requested().lock().unwrap().get(&id).copied();
+        if let Some(newest) = newest {
+          from = prune_behind(&dir, from, newest, KEEP_SEGMENTS);
+        }
+      }
+    });
     Ok(Self {
       child,
       offset: start_at,
       duration: plan.duration,
+      stop,
     })
   }
 
@@ -288,6 +353,7 @@ impl Remux {
   }
 
   pub async fn kill(mut self) {
+    self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = self.child.kill().await;
   }
 }
@@ -343,6 +409,12 @@ pub async fn serve_dir(dir: PathBuf) -> Result<u16> {
       ),
     )
     .fallback_service(tower_http::services::ServeDir::new(dir))
+    .layer(axum::middleware::map_request(
+      |req: axum::extract::Request| async move {
+        note_request(req.uri().path());
+        req
+      },
+    ))
     .layer(tower_http::cors::CorsLayer::permissive())
     .layer(axum::middleware::map_response(
       |mut res: axum::response::Response| async move {
@@ -457,6 +529,7 @@ mod tests {
     );
     let seg = reqwest::get(format!("{base}/seg00000.m4s")).await.unwrap();
     assert_eq!(seg.bytes().await.unwrap().as_ref(), b"abc");
+    assert_eq!(last_requested().lock().unwrap().get("7"), Some(&0));
     assert_eq!(
       reqwest::get(format!("http://127.0.0.1:{port}/x/index.m3u8"))
         .await
@@ -465,6 +538,33 @@ mod tests {
       404
     );
     let _ = tokio::fs::remove_dir_all(dir).await;
+  }
+
+  #[test]
+  fn parses_segment_paths() {
+    assert_eq!(segment_of("/7/seg00123.m4s"), Some(("7".into(), 123)));
+    assert_eq!(segment_of("/7/index.m3u8"), None);
+    assert_eq!(segment_of("/x/seg00001.m4s"), None);
+    assert_eq!(segment_of("/7/a/seg00001.m4s"), None);
+  }
+
+  #[test]
+  fn prunes_only_far_behind_the_player() {
+    let dir = std::env::temp_dir().join(format!("pt-prune-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for n in 0..200u32 {
+      std::fs::write(dir.join(format!("seg{n:05}.m4s")), b"x").unwrap();
+    }
+    let next = prune_behind(&dir, 0, 150, KEEP_SEGMENTS);
+    assert_eq!(next, 75);
+    assert!(!dir.join("seg00074.m4s").exists());
+    assert!(dir.join("seg00075.m4s").exists());
+    assert!(dir.join("seg00199.m4s").exists());
+    // early on nothing is old enough
+    assert_eq!(prune_behind(&dir, 75, 100, KEEP_SEGMENTS), 75);
+    let left = std::fs::read_dir(&dir).unwrap().count();
+    assert_eq!(left, 125);
+    let _ = std::fs::remove_dir_all(dir);
   }
 
   #[test]

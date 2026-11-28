@@ -323,6 +323,30 @@ describe("Player waits for a translated subtitle while the film buffers", () => 
 	});
 });
 
+describe("Player stall watchdog", () => {
+	it("reloads a video that is playing but stuck, and comes back to the same second", async () => {
+		mockStream(true);
+		vi.useFakeTimers({ shouldAdvanceTime: true });
+		const r = render(<Player request={REQ} onClose={() => {}} />);
+		await act(async () => {});
+		await act(async () => {});
+		await act(async () => {});
+		const v = document.querySelector("video") as HTMLVideoElement;
+		Object.defineProperty(v, "paused", { get: () => false, configurable: true });
+		Object.defineProperty(v, "currentTime", { get: () => 1561, set: () => {}, configurable: true });
+		expect(v.getAttribute("src")).toBe(URL_MP4);
+		for (let i = 0; i < 7; i++) {
+			await act(async () => {
+				vi.advanceTimersByTime(1000);
+			});
+		}
+		const reloaded = document.querySelector("video") as HTMLVideoElement;
+		expect(reloaded.getAttribute("src")).toBe(`${URL_MP4}?r=1`);
+		vi.useRealTimers();
+		r.unmount();
+	});
+});
+
 describe("Player fullscreen", () => {
 	it("toggles the native window fullscreen with the button and F, and leaves it on close", async () => {
 		const fs: boolean[] = [];

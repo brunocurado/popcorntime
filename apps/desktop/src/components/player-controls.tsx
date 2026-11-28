@@ -17,6 +17,9 @@ export interface ControlsProps {
 	offset: number;
 	hidden: boolean;
 	onSeekNote?: (note: string | null) => void;
+	/** seconds you can go back from the furthest point reached (the remux
+	 * deletes older segments); undefined = no limit */
+	rewindWindow?: number;
 }
 
 interface Clock {
@@ -44,7 +47,14 @@ function readClock(v: HTMLVideoElement, offset: number): Clock {
 	};
 }
 
-export function Controls({ video, duration, offset, hidden, onSeekNote }: ControlsProps) {
+export function Controls({
+	video,
+	duration,
+	offset,
+	hidden,
+	onSeekNote,
+	rewindWindow,
+}: ControlsProps) {
 	const [clock, setClock] = useState<Clock>({
 		t: offset,
 		ready: offset,
@@ -52,6 +62,8 @@ export function Controls({ video, duration, offset, hidden, onSeekNote }: Contro
 		volume: 1,
 		muted: false,
 	});
+	const [furthest, setFurthest] = useState(offset);
+	useEffect(() => setFurthest(f => Math.max(f, clock.t)), [clock.t]);
 
 	useEffect(() => {
 		if (!video) return;
@@ -81,16 +93,23 @@ export function Controls({ video, duration, offset, hidden, onSeekNote }: Contro
 	const seekTo = useCallback(
 		(filmTime: number) => {
 			if (!video) return;
+			const earliest =
+				rewindWindow !== undefined ? Math.max(offset, furthest - rewindWindow) : offset;
 			let target = Math.max(offset, Math.min(filmTime, total));
 			if (target > clock.ready - 2) {
 				target = Math.max(offset, clock.ready - 2);
 				onSeekNote?.(`Ainda a converter — por agora só até ${formatClock(clock.ready)}`);
+			} else if (target < earliest) {
+				target = earliest;
+				onSeekNote?.(
+					`Só dá para recuar até ${formatClock(earliest)} (a conversão guarda os últimos 5 min)`
+				);
 			} else {
 				onSeekNote?.(null);
 			}
 			video.currentTime = target - offset;
 		},
-		[video, offset, total, clock.ready, onSeekNote]
+		[video, offset, total, clock.ready, onSeekNote, rewindWindow, furthest]
 	);
 
 	// arrow keys: ±10 s

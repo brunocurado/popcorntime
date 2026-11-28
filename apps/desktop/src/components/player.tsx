@@ -58,6 +58,10 @@ const LEAD_SECONDS = 120;
 /** Never hold the film longer than this waiting for subtitles. */
 const MAX_WAIT_MS = 120_000;
 const TRANSLATE_POLL_MS = 2000;
+/** Seconds "playing" without moving before the stream is reloaded. */
+export const STALL_SECONDS = 5;
+/** The remux keeps ~5 min of converted video behind the player. */
+const REWIND_WINDOW = 280;
 
 /**
  * WKWebView ships with the HTML Fullscreen API disabled, so the <video>
@@ -128,6 +132,9 @@ export function Player({
 		setVideoEl(el);
 	}, []);
 	const [seekNote, setSeekNote] = useState<string | null>(null);
+	// bumped to reload a stuck video; the position to come back to
+	const [reloadKey, setReloadKey] = useState(0);
+	const pendingSeek = useRef<number | null>(null);
 	const trackRef = useRef<TextTrack | null>(null);
 	const [info, setInfo] = useState<StreamInfo | null>(null);
 	const [error, setError] = useState<string | null>(null);
@@ -290,6 +297,18 @@ export function Player({
 	const onLoadedMetadata = useCallback(() => {
 		const v = videoRef.current;
 		const i = infoRef.current;
+		if (v && pendingSeek.current !== null) {
+			// back from a stall reload: same spot, keep playing
+			v.currentTime = pendingSeek.current;
+			pendingSeek.current = null;
+			try {
+				v.play()?.catch(() => {});
+			} catch {
+				// ignore
+			}
+			applyCues(v, trackRef, vtt, offset - (i?.remuxed ? i.time_offset : 0));
+			return;
+		}
 		if (v && i && !i.remuxed && startAt > 0 && startAt < (duration() || Infinity) - 5) {
 			v.currentTime = startAt;
 			setResumedAt(startAt);
@@ -510,6 +529,34 @@ export function Player({
 		}
 		if (!gateOpen) gateOpenRef.current = false;
 	}, [gateOpen]);
+
+	// Stall watchdog: WebKit can freeze a remux that switched from "live" to a
+	// finished video while paused. Playing but stuck for a few seconds → reload
+	// the stream and come back to the same second.
+	useEffect(() => {
+		if (!info || !gateOpen) return;
+		let last = -1;
+		let stuck = 0;
+		const id = setInterval(() => {
+			const v = videoRef.current;
+			if (!v || v.paused || v.ended || v.seeking) {
+				stuck = 0;
+				last = v?.currentTime ?? -1;
+				return;
+			}
+			const end = (info.duration || 0) - (info.remuxed ? info.time_offset : 0);
+			if (Math.abs(v.currentTime - last) < 0.05 && (end <= 0 || v.currentTime < end - 3)) stuck++;
+			else stuck = 0;
+			last = v.currentTime;
+			if (stuck >= STALL_SECONDS) {
+				stuck = 0;
+				pendingSeek.current = v.currentTime;
+				setReloadKey(k => k + 1);
+			}
+		}, 1000);
+		return () => clearInterval(id);
+	}, [info, gateOpen]);
+
 	const pct =
 		status && status.total_bytes > 0 ? (status.progress_bytes / status.total_bytes) * 100 : 0;
 
@@ -627,7 +674,14 @@ export function Player({
 					// biome-ignore lint/a11y/useMediaCaption: captions come from the subtitle picker
 					<video
 						ref={attachVideo}
-						src={info.play_url ?? undefined}
+						key={reloadKey}
+						src={
+							info.play_url
+								? reloadKey > 0
+									? `${info.play_url}${info.play_url.includes("?") ? "&" : "?"}r=${reloadKey}`
+									: info.play_url
+								: undefined
+						}
 						preload="auto"
 						className="h-full w-full"
 						style={gateOpen ? undefined : { visibility: "hidden" }}
@@ -729,6 +783,7 @@ export function Player({
 					offset={info.remuxed ? info.time_offset : 0}
 					hidden={hideChrome}
 					onSeekNote={setSeekNote}
+					rewindWindow={info.remuxed ? REWIND_WINDOW : undefined}
 				/>
 			)}
 			{seekNote && <p className="px-4 pb-2 text-xs text-amber-300">{seekNote}</p>}

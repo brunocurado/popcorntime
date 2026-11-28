@@ -69,6 +69,28 @@ describe("pickBest", () => {
 		expect(ranked[0]?.hash).toBe("pack-hint");
 	});
 
+	it("for an episode prefers a ~600 MB file over a 3.7 GB one with more seeds", () => {
+		const best = pickBest(
+			[
+				c({
+					hash: "big",
+					title: "MobLand S02E01 1080p WEB H264-POKE",
+					size: "3.67 GB",
+					seeds: 300,
+				}),
+				c({
+					hash: "small",
+					title: "MobLand S02E01 1080p WEB x265-ELiTE",
+					size: "612 MB",
+					seeds: 80,
+				}),
+				c({ hash: "tiny-dead", title: "MobLand S02E01 720p x264", size: "450 MB", seeds: 1 }),
+			],
+			{ season: 2, episode: 1 }
+		);
+		expect(best?.hash).toBe("small");
+	});
+
 	it("returns null when nothing qualifies", () => {
 		expect(pickBest([c({ seeds: 0 })])).toBeNull();
 	});
