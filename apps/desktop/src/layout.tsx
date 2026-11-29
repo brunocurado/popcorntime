@@ -10,7 +10,7 @@ import { SettingsDialog } from "./components/modal/settings";
 export function DefaultLayout() {
 	return (
 		<>
-			<div className="absolute top-0 left-0 isolate z-40 h-14 w-full" data-tauri-drag-region></div>
+			<div className="absolute top-0 left-0 isolate z-40 h-14 w-full" data-pt-drag-region></div>
 			<Outlet />
 		</>
 	);

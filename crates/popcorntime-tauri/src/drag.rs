@@ -1,6 +1,7 @@
 //! Window dragging on macOS 27+, where AppKit ignores Tauri's
 //! `start_dragging` ("Window move completed without beginning"). The page calls
-//! `window_drag` on a press over a `data-tauri-drag-region`; `window_drag.m`
+//! `window_drag` on a press over a `data-pt-drag-region` (our own attribute, so
+//! Tauri's drag script doesn't run a second mover in parallel); `window_drag.m`
 //! then moves the window with the mouse until it is released.
 use crate::error::Error;
 
@@ -28,6 +29,8 @@ pub fn window_drag(window: tauri::WebviewWindow) -> Result<(), Error> {
   #[cfg(target_os = "macos")]
   {
     if unsafe { pt_drag_needed() } != 1 {
+      // older macOS: AppKit's drag works
+      window.start_dragging().map_err(anyhow::Error::from)?;
       return Ok(());
     }
     window

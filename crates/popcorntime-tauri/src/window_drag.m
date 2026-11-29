@@ -7,7 +7,7 @@
 #import <Cocoa/Cocoa.h>
 
 static NSWindow *press_window;
-static NSPoint press_screen;   // mouse, screen coordinates
+static CGPoint press_screen;   // mouse, global display coordinates (never window-relative)
 static NSPoint press_origin;   // window frame origin at the press
 static BOOL pressed;
 static BOOL armed;
@@ -26,19 +26,20 @@ void pt_drag_install(void) {
     switch (e.type) {
       case NSEventTypeLeftMouseDown:
         press_window = e.window;
-        press_screen = NSEvent.mouseLocation;
-        if (e.window) {
-          press_screen = [e.window convertPointToScreen:e.locationInWindow];
-          press_origin = e.window.frame.origin;
-        }
+        // global position: window-relative points go stale while the window moves
+        // (queued events carry the old origin → the window jitters)
+        press_screen = CGEventGetLocation(e.CGEvent);
+        if (e.window) press_origin = e.window.frame.origin;
         pressed = YES;
         armed = NO;
         break;
       case NSEventTypeLeftMouseDragged:
         if (armed && press_window && !(press_window.styleMask & NSWindowStyleMaskFullScreen)) {
-          NSPoint now = e.window ? [e.window convertPointToScreen:e.locationInWindow] : NSEvent.mouseLocation;
-          [press_window setFrameOrigin:NSMakePoint(press_origin.x + now.x - press_screen.x,
-                                                   press_origin.y + now.y - press_screen.y)];
+          CGPoint now = CGEventGetLocation(e.CGEvent);
+          // CG y grows downward, AppKit y upward
+          NSPoint to = NSMakePoint(round(press_origin.x + now.x - press_screen.x),
+                                   round(press_origin.y - (now.y - press_screen.y)));
+          if (!NSEqualPoints(to, press_window.frame.origin)) [press_window setFrameOrigin:to];
         }
         break;
       case NSEventTypeLeftMouseUp:

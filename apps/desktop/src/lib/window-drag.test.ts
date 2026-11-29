@@ -11,7 +11,7 @@ it("asks the app to follow a press on a drag region, and only there", async () =
 		return null;
 	});
 	const region = document.createElement("div");
-	region.setAttribute("data-tauri-drag-region", "");
+	region.setAttribute("data-pt-drag-region", "");
 	const button = document.createElement("button");
 	document.body.append(region, button);
 	const off = installWindowDrag();

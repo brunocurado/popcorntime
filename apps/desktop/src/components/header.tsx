@@ -81,7 +81,7 @@ export function Header() {
 					</div>
 				</div>
 			</div>
-			<div className="absolute top-0 left-0 z-40 h-14 w-full" data-tauri-drag-region></div>
+			<div className="absolute top-0 left-0 z-40 h-14 w-full" data-pt-drag-region></div>
 		</header>
 	);
 }

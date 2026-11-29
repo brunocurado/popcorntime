@@ -474,7 +474,7 @@ export function MediaDialog() {
 						"ease-[cubic-bezier(0.25, 1, 0.5, 1)]"
 					)}
 				>
-					<div className="absolute top-0 left-0 z-400 h-14 w-full" data-tauri-drag-region></div>
+					<div className="absolute top-0 left-0 z-400 h-14 w-full" data-pt-drag-region></div>
 					<MediaContent />
 				</div>
 			</DialogContent>
