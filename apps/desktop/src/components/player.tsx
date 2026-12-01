@@ -652,13 +652,16 @@ export function Player({
 		>
 			<div
 				ref={topBarRef}
-				className="flex flex-wrap items-center gap-2 bg-black p-3 text-sm transition-opacity duration-300"
+				data-pt-drag-region
+				className="macos:pl-20 flex flex-wrap items-center gap-2 bg-black p-3 text-sm transition-opacity duration-300"
 				style={hideChrome ? { opacity: 0, pointerEvents: "none" } : undefined}
 			>
 				<Button size="sm" variant="secondary" onClick={close}>
 					✕ Close
 				</Button>
-				<span className="mr-auto truncate font-medium">{request.title}</span>
+				<span className="mr-auto truncate font-medium" data-pt-drag-region>
+					{request.title}
+				</span>
 				{native && info && (
 					<span
 						className="rounded bg-white/10 px-2 py-0.5 text-xs text-white/70"
