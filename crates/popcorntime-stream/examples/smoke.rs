@@ -30,7 +30,8 @@ async fn main() -> anyhow::Result<()> {
   let start_at = std::env::var("SMOKE_START")
     .ok()
     .and_then(|v| v.parse().ok());
-  let info = engine.play(&magnet, &hint, start_at, false).await?;
+  let direct = std::env::var("SMOKE_DIRECT").is_ok();
+  let info = engine.play(&magnet, &hint, start_at, direct).await?;
   println!("PLAY {:?} after {:?}", info, t0.elapsed());
   // SMOKE_BENCH=<secs>: only measure download speed and peers, then stop
   if let Some(secs) = env_u32("SMOKE_BENCH") {

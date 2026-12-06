@@ -87,6 +87,8 @@ pub struct StreamEngine {
   dir: PathBuf,
   current: Mutex<Option<(usize, u32)>>,
   remux: Mutex<Option<remux::Remux>>,
+  /// bumped by every play(): only the newest request may own the stream
+  generation: std::sync::atomic::AtomicU64,
 }
 
 fn ext_of(name: &str) -> String {
@@ -251,11 +253,17 @@ impl StreamEngine {
       dir,
       current: Mutex::new(None),
       remux: Mutex::new(None),
+      generation: std::sync::atomic::AtomicU64::new(0),
     }))
   }
 
   pub fn port(&self) -> u16 {
     self.port
+  }
+
+  /// Torrents alive in the session (should be 0 or 1).
+  pub fn torrent_count(&self) -> usize {
+    self.api.api_torrent_list().torrents.len()
   }
 
   /// Drop the current torrent and its files. With `only`, nothing happens
@@ -267,6 +275,13 @@ impl StreamEngine {
       if let (Some(want), Some((id, _))) = (only, *cur)
         && want as usize != id
       {
+        // an older stream (e.g. a source we switched away from) may still be
+        // running: drop that one only
+        drop(cur);
+        let _ = self
+          .session
+          .delete(TorrentIdOrHash::Id(want as usize), true)
+          .await;
         return Ok(());
       }
     }
@@ -298,6 +313,8 @@ impl StreamEngine {
     start_at: Option<f64>,
     direct: bool,
   ) -> Result<StreamInfo> {
+    use std::sync::atomic::Ordering;
+    let mine = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
     self.stop().await?;
     let listed = self
       .session
@@ -345,6 +362,26 @@ impl StreamEngine {
       AddTorrentResponse::Added(id, _) | AddTorrentResponse::AlreadyManaged(id, _) => id,
       AddTorrentResponse::ListOnly(_) => anyhow::bail!("torrent was only listed"),
     };
+    // A newer play() started while this one waited for peers: it owns the
+    // stream. Without this the late one took over and the newer torrent kept
+    // downloading in the background, splitting the bandwidth.
+    if self.generation.load(Ordering::SeqCst) != mine {
+      let _ = self.session.delete(TorrentIdOrHash::Id(id), true).await;
+      anyhow::bail!("superseded by a newer stream");
+    }
+    // one stream at a time: drop anything else still in the session
+    let others: Vec<usize> = self
+      .api
+      .api_torrent_list()
+      .torrents
+      .iter()
+      .filter_map(|t| t.id)
+      .filter(|&other| other != id)
+      .collect();
+    for other in others {
+      tracing::info!(other, "dropping a leftover torrent");
+      let _ = self.session.delete(TorrentIdOrHash::Id(other), true).await;
+    }
     *self.current.lock().await = Some((id, idx as u32));
     let short = basename(&name).to_string();
     let url = format!(
