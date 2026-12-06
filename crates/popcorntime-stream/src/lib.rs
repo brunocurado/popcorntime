@@ -164,9 +164,41 @@ async fn wipe(dir: &PathBuf) {
   let _ = tokio::fs::create_dir_all(dir).await;
 }
 
+/// How the session accepts incoming peer connections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Listen {
+  /// outgoing connections only (the old behaviour)
+  Off,
+  /// TCP + UPnP port forwarding on the router
+  Tcp,
+  /// TCP + uTP (what qBittorrent/Transmission peers mostly speak) + UPnP
+  TcpAndUtp,
+}
+
+impl Listen {
+  pub fn options(self) -> Option<librqbit::ListenerOptions> {
+    let mode = match self {
+      Listen::Off => return None,
+      Listen::Tcp => librqbit::ListenerMode::TcpOnly,
+      Listen::TcpAndUtp => librqbit::ListenerMode::TcpAndUtp,
+    };
+    Some(librqbit::ListenerOptions {
+      mode,
+      // random port each run; announced to DHT and trackers
+      listen_addr: (std::net::Ipv6Addr::UNSPECIFIED, 0).into(),
+      enable_upnp_port_forwarding: true,
+      ..Default::default()
+    })
+  }
+}
+
 impl StreamEngine {
   /// Start the session and its read-only HTTP stream server on 127.0.0.1.
   pub async fn start(dir: PathBuf) -> Result<Arc<Self>> {
+    Self::start_with(dir, Listen::TcpAndUtp).await
+  }
+
+  pub async fn start_with(dir: PathBuf, listen: Listen) -> Result<Arc<Self>> {
     wipe(&dir).await;
     let session = Session::new_with_opts(
       dir.clone(),
@@ -178,6 +210,10 @@ impl StreamEngine {
           persistence: None,
           ..Default::default()
         }),
+        // Accept incoming peers. Without a listener we were invisible to the
+        // swarm: the DHT never announced us and trackers got a port nobody
+        // listens on, so only peers with an open port could ever be reached.
+        listen: listen.options(),
         ..Default::default()
       },
     )

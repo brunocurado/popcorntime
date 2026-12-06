@@ -398,6 +398,195 @@ pub async fn kat_search(query: &str) -> Result<Vec<ExtraTorrent>> {
   )
 }
 
+// ---------------------------------------------------------------- Knaben
+/// Knaben: one API over many trackers (The Pirate Bay proxy, 1337x, …).
+pub const KNABEN_API_URL: &str = "https://api.knaben.org/v1";
+
+#[derive(Debug, Deserialize)]
+struct KnabenResponse {
+  #[serde(default)]
+  hits: Vec<KnabenHit>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct KnabenHit {
+  #[serde(default)]
+  title: String,
+  hash: Option<String>,
+  bytes: Option<u64>,
+  seeders: Option<u32>,
+  live_seeders: Option<u32>,
+  tracker: Option<String>,
+}
+
+fn parse_knaben(json: &str) -> Result<Vec<ExtraTorrent>> {
+  let r: KnabenResponse = serde_json::from_str(json).context("knaben json")?;
+  Ok(
+    r.hits
+      .into_iter()
+      .filter_map(|h| {
+        let hash = h.hash?.to_ascii_lowercase();
+        if !valid_hash(&hash) || h.title.trim().is_empty() {
+          return None;
+        }
+        Some(ExtraTorrent {
+          source: match h.tracker.as_deref().map(str::trim) {
+            Some(t) if !t.is_empty() => format!("Knaben · {t}"),
+            _ => "Knaben".to_string(),
+          },
+          quality: guess_quality(&h.title),
+          seeds: h.live_seeders.unwrap_or(0).max(h.seeders.unwrap_or(0)),
+          size: h.bytes.map(human_size).unwrap_or_default(),
+          title: h.title,
+          hash,
+          file_idx: None,
+          file_name: None,
+        })
+      })
+      .collect(),
+  )
+}
+
+pub async fn knaben_search(query: &str) -> Result<Vec<ExtraTorrent>> {
+  let q = query.trim();
+  anyhow::ensure!(!q.is_empty(), "empty Knaben query");
+  let body = serde_json::json!({
+    "search_type": "100%",
+    "search_field": "title",
+    "query": q,
+    "order_by": "seeders",
+    "order_direction": "desc",
+    "size": 50,
+    "hide_unsafe": true,
+    "hide_xxx": true,
+  });
+  let text = http_client()?
+    .post(KNABEN_API_URL)
+    .json(&body)
+    .send()
+    .await
+    .context("knaben request failed")?
+    .error_for_status()?
+    .text()
+    .await?;
+  parse_knaben(&text)
+}
+
+// --------------------------------------------------------------- Torrentz
+/// Torrentz (torrentz.cc, a 2020s successor of the old site): RSS per search.
+pub const TORRENTZ_BASE_URL: &str = "https://torrentz.cc";
+
+fn xml_unescape(s: &str) -> String {
+  s.replace("&lt;", "<")
+    .replace("&gt;", ">")
+    .replace("&quot;", "\"")
+    .replace("&#39;", "'")
+    .replace("&apos;", "'")
+    .replace("&amp;", "&")
+}
+
+fn parse_torrentz_rss(xml: &str) -> Vec<ExtraTorrent> {
+  xml
+    .split("<item>")
+    .skip(1)
+    .filter_map(|item| {
+      let title = xml_unescape(between(item, "<title>", "</title>")?.trim());
+      let desc = between(item, "<description>", "</description>")?;
+      // "Size: 5.27 GB Seeds: 176 Peers: 130 Hash: 7b77…"
+      let size = between(desc, "Size: ", " Seeds:")?.trim().to_string();
+      let seeds = between(desc, "Seeds: ", " Peers:")?.trim().parse().ok()?;
+      let hash = desc
+        .split("Hash: ")
+        .nth(1)?
+        .trim()
+        .get(..40)?
+        .to_ascii_lowercase();
+      if !valid_hash(&hash) || title.is_empty() {
+        return None;
+      }
+      Some(ExtraTorrent {
+        source: "Torrentz".to_string(),
+        quality: guess_quality(&title),
+        title,
+        hash,
+        seeds,
+        size,
+        file_idx: None,
+        file_name: None,
+      })
+    })
+    .collect()
+}
+
+pub async fn torrentz_search(query: &str) -> Result<Vec<ExtraTorrent>> {
+  let q = query.trim();
+  anyhow::ensure!(!q.is_empty(), "empty Torrentz query");
+  let encoded: String = url::form_urlencoded::byte_serialize(q.as_bytes()).collect();
+  let url = format!("{TORRENTZ_BASE_URL}/feed?q={encoded}");
+  let xml = http_client()?
+    .get(&url)
+    .send()
+    .await
+    .with_context(|| format!("torrentz request failed: {url}"))?
+    .error_for_status()?
+    .text()
+    .await?;
+  Ok(parse_torrentz_rss(&xml))
+}
+
+// ------------------------------------------------------- text-search filter
+fn normalise_name(s: &str) -> String {
+  let spaced: String = s
+    .chars()
+    .map(|c| if matches!(c, '.' | '_' | '+') { ' ' } else { c })
+    .collect();
+  spaced
+    .split_whitespace()
+    .collect::<Vec<_>>()
+    .join(" ")
+    .to_lowercase()
+}
+
+/// Text searches (Knaben, Torrentz, KAT) also return look-alikes: "Beyond
+/// Westworld", "The Bad Guys Breaking In". Keep a release only when its name
+/// starts with the title — after any site prefix such as "[EZTV] " or
+/// "www.UIndex.org - ".
+pub fn release_matches(release: &str, title: &str) -> bool {
+  let (r, t) = (normalise_name(release), normalise_name(title));
+  if t.is_empty() {
+    return false;
+  }
+  let mut from = 0;
+  while let Some(pos) = r[from..].find(&t) {
+    let at = from + pos;
+    let before = r[..at].trim_end();
+    let after = r[at + t.len()..].chars().next();
+    let ends_word = after.is_none_or(|c| !c.is_alphanumeric());
+    let starts_clean = before.is_empty() || before.ends_with(['-', ']', ')', '|', ':', '】', '}']);
+    if ends_word && starts_clean {
+      return true;
+    }
+    from = at + t.len();
+  }
+  false
+}
+
+/// Same `SxxEyy` and the same show.
+pub fn is_episode_release(release: &str, show: &str, season: u32, episode: u32) -> bool {
+  let tag = episode_tag(season, episode);
+  release
+    .to_ascii_uppercase()
+    .replace([' ', '.'], "")
+    .contains(&tag)
+    && release_matches(release, show)
+}
+
+/// Same title and, when known, the same year.
+pub fn is_movie_release(release: &str, title: &str, year: Option<u32>) -> bool {
+  release_matches(release, title) && year.is_none_or(|y| release.contains(&y.to_string()))
+}
+
 /// `S01E02` tag used to keep only matching KAT episode results.
 pub fn episode_tag(season: u32, episode: u32) -> String {
   format!("S{season:02}E{episode:02}")
@@ -430,18 +619,51 @@ pub async fn extra_sources(
     Some(y) => format!("{t} {y}"),
     None => t.to_string(),
   });
+  let filtered = |r: Result<Vec<ExtraTorrent>>| {
+    r.map(|mut v| {
+      if let Some(t) = title {
+        v.retain(|x| is_movie_release(&x.title, t, year));
+      }
+      v
+    })
+  };
+  let q = kat_query.as_deref();
   let kat = async {
-    match &kat_query {
+    match q {
       Some(q) => kat_search(q).await,
       None => Ok(Vec::new()),
     }
   };
-  let (a, b, c) = tokio::join!(torrentio_movie(imdb), apibay_movie(imdb), kat);
-  Ok(merge(vec![("torrentio", a), ("apibay", b), ("kat", c)]))
+  let knaben = async {
+    match q {
+      Some(q) => knaben_search(q).await,
+      None => Ok(Vec::new()),
+    }
+  };
+  let torrentz = async {
+    match q {
+      Some(q) => torrentz_search(q).await,
+      None => Ok(Vec::new()),
+    }
+  };
+  let (a, b, c, d, e) = tokio::join!(
+    torrentio_movie(imdb),
+    apibay_movie(imdb),
+    kat,
+    knaben,
+    torrentz
+  );
+  Ok(merge(vec![
+    ("torrentio", a),
+    ("apibay", b),
+    ("kat", filtered(c)),
+    ("knaben", filtered(d)),
+    ("torrentz", filtered(e)),
+  ]))
 }
 
-/// Torrents for one episode: Torrentio (with pack file hints) + KAT results
-/// whose name carries the `SxxEyy` tag.
+/// Torrents for one episode: Torrentio (with pack file hints) plus the text
+/// searches (KAT, Knaben, Torrentz), kept only for the same show and `SxxEyy`.
 pub async fn episode_sources(
   imdb: &str,
   show: &str,
@@ -450,21 +672,47 @@ pub async fn episode_sources(
 ) -> Result<Vec<ExtraTorrent>> {
   normalize_imdb(imdb)?;
   let tag = episode_tag(season, episode);
-  let kat = async {
-    if show.trim().is_empty() {
-      return Ok(Vec::new());
-    }
-    let mut v = kat_search(&format!("{show} {tag}")).await?;
-    v.retain(|t| {
-      t.title
-        .to_ascii_uppercase()
-        .replace(' ', ".")
-        .contains(&tag)
-    });
-    Ok(v)
+  let query = format!("{show} {tag}");
+  let has_show = !show.trim().is_empty();
+  let keep = |r: Result<Vec<ExtraTorrent>>| {
+    r.map(|mut v| {
+      v.retain(|t| is_episode_release(&t.title, show, season, episode));
+      v
+    })
   };
-  let (a, b) = tokio::join!(torrentio_episode(imdb, season, episode), kat);
-  Ok(merge(vec![("torrentio", a), ("kat", b)]))
+  let kat = async {
+    if has_show {
+      kat_search(&query).await
+    } else {
+      Ok(Vec::new())
+    }
+  };
+  let knaben = async {
+    if has_show {
+      knaben_search(&query).await
+    } else {
+      Ok(Vec::new())
+    }
+  };
+  let torrentz = async {
+    if has_show {
+      torrentz_search(&query).await
+    } else {
+      Ok(Vec::new())
+    }
+  };
+  let (a, b, c, d) = tokio::join!(
+    torrentio_episode(imdb, season, episode),
+    kat,
+    knaben,
+    torrentz
+  );
+  Ok(merge(vec![
+    ("torrentio", a),
+    ("kat", keep(b)),
+    ("knaben", keep(c)),
+    ("torrentz", keep(d)),
+  ]))
 }
 
 #[cfg(test)]
@@ -575,6 +823,101 @@ mod tests {
       Some("3af1684ae2b5cb57aeae03a4216b5928ac258d42")
     );
     assert!(parse_kat_magnet_hash("no magnet").is_none());
+  }
+
+  #[test]
+  fn keeps_the_same_show_only() {
+    assert!(release_matches(
+      "Westworld.S01E02.1080p.WEB-DL",
+      "Westworld"
+    ));
+    assert!(release_matches(
+      "www UIndex org - Mobland S02E01 720p",
+      "MobLand"
+    ));
+    assert!(release_matches(
+      "[EZTV] Breaking Bad S01E02",
+      "Breaking Bad"
+    ));
+    assert!(!release_matches("Beyond Westworld S01 1080p", "Westworld"));
+    assert!(!release_matches(
+      "The Bad Guys Breaking In S01E02",
+      "Breaking Bad"
+    ));
+    assert!(!release_matches("Westworlds S01E02", "Westworld"));
+    assert!(is_episode_release(
+      "Westworld S01E02 720p",
+      "Westworld",
+      1,
+      2
+    ));
+    assert!(is_episode_release(
+      "Westworld.S01E02.HDTV",
+      "Westworld",
+      1,
+      2
+    ));
+    assert!(!is_episode_release(
+      "Westworld S01E03 720p",
+      "Westworld",
+      1,
+      2
+    ));
+    assert!(is_movie_release(
+      "The.Matrix.1999.1080p",
+      "The Matrix",
+      Some(1999)
+    ));
+    assert!(!is_movie_release(
+      "The Matrix Reloaded 2003",
+      "The Matrix",
+      Some(1999)
+    ));
+  }
+
+  #[test]
+  fn parses_knaben_hits() {
+    let json = r#"{"hits":[
+      {"title":"Westworld S01E02 1080p WEB-DL DD5.1 H.264-monkee","hash":"12FDA0D40B5CDF009E2085A3A08301A1E2C4F81F",
+       "bytes":1750199173,"seeders":12,"liveSeeders":14,"tracker":"The Pirate Bay"},
+      {"title":"no hash","hash":null,"bytes":1,"seeders":5}
+    ],"total":{"value":2}}"#;
+    let v = parse_knaben(json).unwrap();
+    assert_eq!(v.len(), 1);
+    assert_eq!(v[0].hash, "12fda0d40b5cdf009e2085a3a08301a1e2c4f81f");
+    assert_eq!(v[0].seeds, 14);
+    assert_eq!(v[0].source, "Knaben · The Pirate Bay");
+    assert_eq!(v[0].quality, "1080p");
+    assert!(v[0].size.starts_with("1.6"));
+  }
+
+  #[test]
+  fn parses_torrentz_rss() {
+    let xml = "<rss><channel><title>x</title>\
+      <item><title>MobLand S02E01 1080p WEB-DL DDP5 1 x265 FLUX &amp; co</title><link>l</link>\
+      <description>Size: 999.7 MB Seeds: 44 Peers: 12 Hash: 7b77662ab97be0f968973febe8ccac977ed7ee71</description></item>\
+      <item><title>broken</title><description>Size: 1 GB</description></item>\
+      </channel></rss>";
+    let v = parse_torrentz_rss(xml);
+    assert_eq!(v.len(), 1);
+    assert_eq!(
+      v[0].title,
+      "MobLand S02E01 1080p WEB-DL DDP5 1 x265 FLUX & co"
+    );
+    assert_eq!(v[0].seeds, 44);
+    assert_eq!(v[0].size, "999.7 MB");
+    assert_eq!(v[0].hash, "7b77662ab97be0f968973febe8ccac977ed7ee71");
+  }
+
+  #[tokio::test]
+  #[ignore = "hits the live network"]
+  async fn live_knaben_and_torrentz_find_westworld() {
+    let all = episode_sources("tt0475784", "Westworld", 1, 2)
+      .await
+      .unwrap();
+    assert!(all.iter().any(|t| t.source.starts_with("Knaben")));
+    assert!(all.iter().any(|t| t.source == "Torrentz"));
+    assert!(all.iter().all(|t| !t.title.contains("Beyond")));
   }
 
   #[tokio::test]
