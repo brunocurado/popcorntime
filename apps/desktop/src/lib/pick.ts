@@ -13,6 +13,10 @@ export interface Candidate {
 	source: string;
 	fileIdx?: number | null;
 	fileName?: string | null;
+	/** people still downloading (they share too); from the live check */
+	leechers?: number;
+	/** seeds/leechers were just asked from the trackers */
+	live?: boolean;
 }
 
 /** Same cap the stream engine enforces per file. */
@@ -72,6 +76,8 @@ export function scoreCandidate(
 	if (q === null) return null;
 
 	let score = q * 2 + Math.log2(c.seeds + 1) * 1.2;
+	// leechers share what they have: more of them, faster start
+	if (c.leechers) score += Math.log2(c.leechers + 1) * 0.4;
 	if (c.seeds < 3) score -= 2;
 	if (/x264|h\.?264|\bavc\b/i.test(text)) score += 0.6;
 	if (/x265|hevc|h\.?265/i.test(text)) score += 0.3;
@@ -110,4 +116,51 @@ export function pickBest(
 	episode?: { season: number; episode: number }
 ): Candidate | null {
 	return rankCandidates(list, episode)[0] ?? null;
+}
+
+/** How many top candidates get a live check (one tracker packet covers 70). */
+export const LIVE_CHECK = 15;
+/** Never hold Play longer than this for the live check. */
+export const LIVE_CHECK_MS = 3000;
+
+export interface LiveHealth {
+	hash: string;
+	seeds: number;
+	leechers: number;
+	trackers: number;
+}
+
+/** Replace published seed counts with what the trackers say right now. */
+export function withHealth(list: Candidate[], health: LiveHealth[]): Candidate[] {
+	const by = new Map(health.filter(h => h.trackers > 0).map(h => [h.hash.toLowerCase(), h]));
+	return list.map(c => {
+		const h = by.get(c.hash.toLowerCase());
+		return h ? { ...c, seeds: h.seeds, leechers: h.leechers, live: true } : c;
+	});
+}
+
+/**
+ * Best first, using live tracker numbers for the top candidates. If the check
+ * fails or is slow, falls back to the published counts.
+ */
+export async function rankLive(
+	list: Candidate[],
+	check: (hashes: string[]) => Promise<LiveHealth[]>,
+	episode?: { season: number; episode: number },
+	timeoutMs = LIVE_CHECK_MS
+): Promise<Candidate[]> {
+	const ranked = rankCandidates(list, episode);
+	const top = ranked.slice(0, LIVE_CHECK);
+	if (top.length === 0) return ranked;
+	let health: LiveHealth[] = [];
+	try {
+		health = await Promise.race([
+			check(top.map(c => c.hash)),
+			new Promise<LiveHealth[]>(resolve => setTimeout(() => resolve([]), timeoutMs)),
+		]);
+	} catch {
+		health = [];
+	}
+	if (health.length === 0) return ranked;
+	return [...rankCandidates(withHealth(top, health), episode), ...ranked.slice(LIVE_CHECK)];
 }

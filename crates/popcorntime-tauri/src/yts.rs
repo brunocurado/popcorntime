@@ -121,3 +121,12 @@ pub async fn series_meta(
     .await
     .map_err(Into::into)
 }
+
+/// Live seeders/leechers from the trackers (BEP 15 scrape), ~1 s for a list.
+#[tauri::command(async)]
+#[specta::specta]
+pub async fn torrent_health(
+  hashes: Vec<String>,
+) -> Result<Vec<popcorntime_yts_client::health::TorrentHealth>, Error> {
+  Ok(popcorntime_yts_client::health::scrape_health(&hashes).await)
+}

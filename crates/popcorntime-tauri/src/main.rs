@@ -30,6 +30,7 @@ fn main() {
       popcorntime_tauri::yts::yts_magnet_url,
       popcorntime_tauri::yts::extra_sources,
       popcorntime_tauri::yts::episode_sources,
+      popcorntime_tauri::yts::torrent_health,
       popcorntime_tauri::yts::series_catalog,
       popcorntime_tauri::yts::series_meta,
       popcorntime_tauri::drag::window_drag,

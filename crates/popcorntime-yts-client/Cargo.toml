@@ -11,7 +11,7 @@ url.workspace = true
 serde_json.workspace = true
 serde.workspace = true
 anyhow.workspace = true
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "net", "time"] }
 specta = { workspace = true, features = ["serde", "derive"] }
 tracing.workspace = true
 futures-util.workspace = true

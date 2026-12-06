@@ -1,9 +1,10 @@
 import { Button } from "@popcorntime/ui/components/button";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Controls } from "@/components/player-controls";
 import { formatClock, type ProgressKind, saveProgress } from "@/lib/library";
 import { MpvVideo } from "@/lib/mpv-video";
+import type { PlaySource } from "@/lib/play-sources";
 import { mpvAvailable, mpvClose, mpvOpen, mpvSet } from "@/tauri/mpv";
 import {
 	type FileHint,
@@ -40,6 +41,10 @@ export interface PlayRequest {
 	episodeTitle?: string;
 	/** resume position in seconds */
 	startAt?: number;
+	/** what is playing, e.g. "1080p · 376 seeds agora · 1.6 GB · Torrentio" */
+	sourceLabel?: string;
+	/** next-best sources, tried in order when this one is too slow */
+	fallbacks?: PlaySource[];
 }
 
 export interface NextUp {
@@ -64,6 +69,24 @@ const TRANSLATE_POLL_MS = 2000;
 export const STALL_SECONDS = 5;
 /** The remux keeps ~5 min of converted video behind the player. */
 const REWIND_WINDOW = 280;
+/** Give a new source this long before judging its speed. */
+export const SLOW_GRACE_MS = 25_000;
+/** Speed is averaged over this window. */
+const SLOW_WINDOW_MS = 20_000;
+/** Download must beat the film's own bitrate by this much… */
+const SLOW_FACTOR = 1.1;
+/** …unless this much film is already buffered ahead. */
+const AHEAD_OK_S = 90;
+/** Still "connecting to peers" after this long → try the next source. */
+export const STUCK_CONNECTING_MS = 45_000;
+/** Bytes per second the film needs: size over length (guess when unknown). */
+export function neededRate(fileSize: number, durationS: number, kind: ProgressKind) {
+	const d = durationS > 0 ? durationS : kind === "episode" ? 45 * 60 : 110 * 60;
+	return fileSize / d;
+}
+function mbps(bytesPerS: number) {
+	return `${(bytesPerS / 1024 / 1024).toFixed(1).replace(".", ",")} MB/s`;
+}
 
 /**
  * WKWebView ships with the HTML Fullscreen API disabled, so the <video>
@@ -170,7 +193,28 @@ export function Player({
 	const topBarRef = useRef<HTMLDivElement>(null);
 	const bottomBarRef = useRef<HTMLDivElement>(null);
 	/** where this stream starts: the resume point, or 0 after "start over" */
-	const startAt = restart.key === request.key ? 0 : (request.startAt ?? 0);
+	// the torrent playing: the chosen one, or a reserve after a slow start
+	const sources = useMemo<PlaySource[]>(
+		() => [
+			{ magnet: request.magnet, hint: request.hint, label: request.sourceLabel ?? "" },
+			...(request.fallbacks ?? []),
+		],
+		[request.magnet, request.hint, request.sourceLabel, request.fallbacks]
+	);
+	const [sourceIdx, setSourceIdx] = useState(0);
+	const [switchAt, setSwitchAt] = useState<number | null>(null);
+	const [switchNote, setSwitchNote] = useState<string | null>(null);
+	const current = sources[sourceIdx] ?? sources[0];
+	const currentRef = useRef(current);
+	currentRef.current = current;
+	// a new title starts on its own best source
+	const lastKey = useRef(request.key);
+	if (lastKey.current !== request.key) {
+		lastKey.current = request.key;
+		if (sourceIdx !== 0) setSourceIdx(0);
+		if (switchAt !== null) setSwitchAt(null);
+	}
+	const startAt = switchAt ?? (restart.key === request.key ? 0 : (request.startAt ?? 0));
 	const idleTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 	const infoRef = useRef<StreamInfo | null>(null);
 	infoRef.current = info;
@@ -215,8 +259,8 @@ export function Player({
 				season: r.season,
 				episode: r.episode,
 				episodeTitle: r.episodeTitle,
-				magnet: r.magnet,
-				hint: r.hint,
+				magnet: currentRef.current?.magnet ?? r.magnet,
+				hint: currentRef.current?.hint ?? r.hint,
 				position: p,
 				duration: duration(),
 			});
@@ -291,7 +335,7 @@ export function Player({
 			.then(has => {
 				const direct = has && !nativeFailed;
 				if (!cancelled) setNative(direct);
-				return streamPlay(request.magnet, request.hint, startAt, direct);
+				return streamPlay(current?.magnet ?? request.magnet, current?.hint, startAt, direct);
 			})
 			.then(res => {
 				startedId = res.torrent_id;
@@ -311,7 +355,7 @@ export function Player({
 			// only stops if nothing newer started meanwhile
 			if (startedId !== null) void streamStop(startedId);
 		};
-	}, [request.magnet, request.key, restart.n, nativeFailed]);
+	}, [current?.magnet, request.key, restart.n, nativeFailed]);
 
 	// Native video: mpv draws under the page; the adapter stands in for <video>.
 	useEffect(() => {
@@ -636,6 +680,74 @@ export function Player({
 		return () => clearInterval(id);
 	}, [info, gateOpen, native]);
 
+	// ---- slow source → the next best one (2 reserves at most)
+	const hasReserve = sourceIdx < sources.length - 1;
+	const switchSource = useCallback(
+		(why: string) => {
+			const next = sources[sourceIdx + 1];
+			if (!next) return;
+			const at = info ? position() : startAt;
+			persist(at > 0 ? at : undefined);
+			setSwitchAt(at > 0 ? at : 0);
+			setSwitchNote(`${why} — a passar para: ${next.label || "a fonte seguinte"}`);
+			setSourceIdx(i => i + 1);
+		},
+		[sources, sourceIdx, info, position, startAt, persist]
+	);
+	useEffect(() => {
+		if (!switchNote) return;
+		const t = setTimeout(() => setSwitchNote(null), 12_000);
+		return () => clearTimeout(t);
+	}, [switchNote]);
+
+	// stuck on "connecting to peers"
+	useEffect(() => {
+		if (info || error || !hasReserve) return;
+		const t = setTimeout(
+			() => switchSource("Sem peers a responder ao fim de 45 s"),
+			STUCK_CONNECTING_MS
+		);
+		return () => clearTimeout(t);
+	}, [info, error, hasReserve, switchSource]);
+
+	// the source failed outright
+	useEffect(() => {
+		if (error && hasReserve) switchSource("Esta fonte falhou");
+	}, [error, hasReserve, switchSource]);
+
+	// too slow for this film's bitrate, and not much buffered
+	const samples = useRef<{ t: number; bytes: number }[]>([]);
+	const sourceStart = useRef(Date.now());
+	useEffect(() => {
+		samples.current = [];
+		sourceStart.current = Date.now();
+	}, [info]);
+	useEffect(() => {
+		if (!info || !status || !hasReserve) return;
+		const now = Date.now();
+		samples.current.push({ t: now, bytes: status.progress_bytes });
+		samples.current = samples.current.filter(s => now - s.t <= SLOW_WINDOW_MS + 2000);
+		if (now - sourceStart.current < SLOW_GRACE_MS) return;
+		const first = samples.current[0];
+		if (!first || now - first.t < SLOW_WINDOW_MS * 0.75) return;
+		const speed = (status.progress_bytes - first.bytes) / ((now - first.t) / 1000);
+		const need = neededRate(info.file_size, duration(), request.kind);
+		const complete = status.total_bytes > 0 && status.progress_bytes >= status.total_bytes * 0.98;
+		const v = videoRef.current;
+		let ahead = 0;
+		if (v) {
+			try {
+				const b = v.buffered;
+				if (b && b.length > 0) ahead = b.end(b.length - 1) - v.currentTime;
+			} catch {
+				ahead = 0;
+			}
+		}
+		if (!complete && speed < need * SLOW_FACTOR && ahead < AHEAD_OK_S) {
+			switchSource(`Fonte lenta (${mbps(speed)}; este ficheiro precisa de ~${mbps(need)})`);
+		}
+	}, [status, info, hasReserve, duration, request.kind, switchSource]);
+
 	const pct =
 		status && status.total_bytes > 0 ? (status.progress_bytes / status.total_bytes) * 100 : 0;
 
@@ -662,6 +774,21 @@ export function Player({
 				<span className="mr-auto truncate font-medium" data-pt-drag-region>
 					{request.title}
 				</span>
+				{current?.label && (
+					<span className="text-xs text-white/60" data-testid="source-label">
+						{current.label}
+					</span>
+				)}
+				{hasReserve && (
+					<Button
+						size="sm"
+						variant="secondary"
+						onClick={() => switchSource("Mudaste de fonte")}
+						title={sources[sourceIdx + 1]?.label}
+					>
+						⇄ Outra fonte
+					</Button>
+				)}
 				{native && info && (
 					<span
 						className="rounded bg-white/10 px-2 py-0.5 text-xs text-white/70"
@@ -747,6 +874,11 @@ export function Player({
 					{fullscreen ? "⤡ Exit fullscreen" : "⤢ Fullscreen"}
 				</Button>
 			</div>
+			{switchNote && (
+				<p className="bg-black px-3 py-1 text-xs text-amber-300" data-testid="switch-note">
+					{switchNote}
+				</p>
+			)}
 			{subError && <p className="bg-black px-3 text-xs text-red-400">{subError}</p>}
 			{translateNote && <p className="bg-black px-3 text-xs text-amber-300">{translateNote}</p>}
 

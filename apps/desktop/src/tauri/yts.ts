@@ -420,3 +420,17 @@ export async function subtitleTranslateProgress(
 export async function subtitleTranslateCancel(): Promise<void> {
 	await invoke("subtitle_translate_cancel");
 }
+
+/** Live seeders/leechers asked from the trackers right now (~1 s). */
+export interface TorrentHealth {
+	hash: string;
+	seeds: number;
+	leechers: number;
+	/** trackers that answered for it (0 = unknown, not necessarily dead) */
+	trackers: number;
+}
+
+export async function torrentHealth(hashes: string[]): Promise<TorrentHealth[]> {
+	if (hashes.length === 0) return [];
+	return ((await invoke("torrent_health", { hashes })) as TorrentHealth[]) ?? [];
+}

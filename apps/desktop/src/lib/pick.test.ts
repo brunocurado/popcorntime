@@ -1,5 +1,12 @@
 import { describe, expect, it } from "vitest";
-import { type Candidate, parseSize, pickBest, rankCandidates, scoreCandidate } from "@/lib/pick";
+import {
+	type Candidate,
+	parseSize,
+	pickBest,
+	rankCandidates,
+	rankLive,
+	scoreCandidate,
+} from "@/lib/pick";
 
 const c = (over: Partial<Candidate>): Candidate => ({
 	hash: Math.random().toString(16).slice(2).padEnd(40, "0"),
@@ -93,5 +100,35 @@ describe("pickBest", () => {
 
 	it("returns null when nothing qualifies", () => {
 		expect(pickBest([c({ seeds: 0 })])).toBeNull();
+	});
+
+	it("trusts the trackers over stale published seeds and drops dead torrents", async () => {
+		const list = [
+			c({ hash: "stale", title: "Westworld S01E02 1080p x265", size: "900 MB", seeds: 368 }),
+			c({ hash: "alive", title: "Westworld S01E02 1080p x265", size: "900 MB", seeds: 40 }),
+			c({ hash: "dead", title: "Westworld S01E02 720p x264", size: "700 MB", seeds: 90 }),
+		];
+		const check = async (hashes: string[]) => {
+			expect(hashes.sort()).toEqual(["alive", "dead", "stale"]);
+			return [
+				{ hash: "stale", seeds: 4, leechers: 1, trackers: 3 },
+				{ hash: "alive", seeds: 210, leechers: 120, trackers: 5 },
+				{ hash: "dead", seeds: 0, leechers: 6, trackers: 4 },
+			];
+		};
+		const ranked = await rankLive(list, check, { season: 1, episode: 2 });
+		expect(ranked.map(x => x.hash)).toEqual(["alive", "stale"]);
+		expect(ranked[0]).toMatchObject({ seeds: 210, leechers: 120, live: true });
+	});
+
+	it("keeps the published order when the trackers don't answer in time", async () => {
+		const list = [
+			c({ hash: "a", title: "X 1080p", size: "1 GB", seeds: 50 }),
+			c({ hash: "b", title: "X 1080p", size: "1 GB", seeds: 10 }),
+		];
+		const slow = () => new Promise<never>(() => {});
+		const ranked = await rankLive(list, slow, undefined, 20);
+		expect(ranked.map(x => x.hash)).toEqual(["a", "b"]);
+		expect(ranked[0]?.live).toBeUndefined();
 	});
 });

@@ -17,13 +17,16 @@ import {
 	type ProgressEntry,
 	resumePosition,
 } from "@/lib/library";
-import { type Candidate, pickBest } from "@/lib/pick";
+import { type Candidate, pickBest, rankLive } from "@/lib/pick";
+import { playSources } from "@/lib/play-sources";
 import {
 	type ExtraTorrent,
 	extraSources,
 	type FileHint,
 	mergeYtsMovie,
 	openMagnet,
+	type TorrentHealth,
+	torrentHealth,
 	type YtsMovie,
 	ytsListMovies,
 	ytsMagnetUrl,
@@ -178,7 +181,7 @@ export function ExtraSources({
 	failed,
 	knownHashes,
 	onPlay,
-	title = "Mais fontes (Torrentio · Pirate Bay · Kickass)",
+	title = "Mais fontes (Torrentio · Pirate Bay · Kickass · Knaben · Torrentz)",
 }: {
 	items: ExtraTorrent[] | null;
 	failed: boolean;
@@ -190,6 +193,26 @@ export function ExtraSources({
 	const known = useMemo(() => new Set(knownHashes.map(h => h.toLowerCase())), [knownHashes]);
 	const fresh = (items ?? []).filter(t => !known.has(t.hash));
 	const visible = showAll ? fresh : fresh.slice(0, 8);
+	// what the trackers say right now for the rows on screen
+	const [health, setHealth] = useState<Map<string, TorrentHealth>>(new Map());
+	const visibleKey = visible.map(t => t.hash).join(",");
+	useEffect(() => {
+		if (!visibleKey) return;
+		let cancelled = false;
+		torrentHealth(visibleKey.split(","))
+			.then(list => {
+				if (cancelled) return;
+				setHealth(prev => {
+					const next = new Map(prev);
+					for (const h of list ?? []) if (h.trackers > 0) next.set(h.hash.toLowerCase(), h);
+					return next;
+				});
+			})
+			.catch(() => {});
+		return () => {
+			cancelled = true;
+		};
+	}, [visibleKey]);
 
 	return (
 		<div className="flex flex-col gap-2">
@@ -203,26 +226,44 @@ export function ExtraSources({
 			{items !== null && fresh.length === 0 && (
 				<p className="text-muted-foreground text-sm">No extra torrents found.</p>
 			)}
-			{visible.map(t => (
-				<div
-					key={t.hash}
-					className="flex flex-wrap items-center gap-2 rounded-lg border p-2 text-sm"
-				>
-					{t.quality && <Badge variant="secondary">{t.quality}</Badge>}
-					<span className="min-w-0 flex-1 truncate" title={t.file_name ?? t.title}>
-						{t.file_name ?? t.title}
-					</span>
-					<span className="text-muted-foreground w-full text-xs">
-						{t.source} · {t.size || "?"} · {t.seeds} seeds
-					</span>
-					<MagnetButtons
-						hash={t.hash}
-						name={t.title}
-						onPlay={onPlay}
-						hint={{ file_idx: t.file_idx ?? null, file_name: t.file_name ?? null }}
-					/>
-				</div>
-			))}
+			{visible.map(t => {
+				const live = health.get(t.hash.toLowerCase());
+				const dead = live !== undefined && live.seeds === 0;
+				return (
+					<div
+						key={t.hash}
+						data-testid={`source-${t.hash}`}
+						className={`flex flex-wrap items-center gap-2 rounded-lg border p-2 text-sm ${dead ? "opacity-45" : ""}`}
+					>
+						{t.quality && <Badge variant="secondary">{t.quality}</Badge>}
+						<span className="min-w-0 flex-1 truncate" title={t.file_name ?? t.title}>
+							{t.file_name ?? t.title}
+						</span>
+						<span className="text-muted-foreground w-full text-xs">
+							{t.source} · {t.size || "?"} ·{" "}
+							{live ? (
+								dead ? (
+									<span title={`${live.leechers} a descarregar, ninguém com o ficheiro completo`}>
+										⚪ sem seeds agora
+									</span>
+								) : (
+									<span title="Perguntado aos trackers agora">
+										🟢 {live.seeds} seeds agora · {live.leechers} a partilhar
+									</span>
+								)
+							) : (
+								`${t.seeds} seeds`
+							)}
+						</span>
+						<MagnetButtons
+							hash={t.hash}
+							name={t.title}
+							onPlay={onPlay}
+							hint={{ file_idx: t.file_idx ?? null, file_name: t.file_name ?? null }}
+						/>
+					</div>
+				);
+			})}
 			{fresh.length > visible.length && (
 				<Button size="sm" variant="outline" onClick={() => setShowAll(true)}>
 					Show all {fresh.length}
@@ -320,7 +361,7 @@ function MovieDialog({ movie, onPlay }: { movie: YtsMovie; onPlay: (req: PlayReq
 		};
 	}, [movie.imdb_code, movie.title, movie.year]);
 
-	const best = useMemo(() => {
+	const candidates = useMemo(() => {
 		const yts: Candidate[] = shown.torrents.map(t => ({
 			hash: t.hash,
 			title: `${shown.title} ${t.quality} ${t.type} x264`,
@@ -329,24 +370,57 @@ function MovieDialog({ movie, onPlay }: { movie: YtsMovie; onPlay: (req: PlayReq
 			size: t.size,
 			source: "YTS",
 		}));
-		return pickBest([...yts, ...toCandidates(extras ?? [])]);
+		return [...yts, ...toCandidates(extras ?? [])];
 	}, [shown.torrents, shown.title, extras]);
 
+	// published seeds can be days old: re-rank with what the trackers say now
+	const [liveRanked, setLiveRanked] = useState<Candidate[] | null>(null);
+	useEffect(() => {
+		let cancelled = false;
+		setLiveRanked(null);
+		if (extras === null || candidates.length === 0) return;
+		rankLive(candidates, torrentHealth)
+			.then(r => {
+				if (!cancelled) setLiveRanked(r);
+			})
+			.catch(() => {});
+		return () => {
+			cancelled = true;
+		};
+	}, [candidates, extras]);
+	const best = liveRanked ? (liveRanked[0] ?? null) : pickBest(candidates);
+
 	const playBest = useCallback(async () => {
-		if (!best) {
+		setAutoError(null);
+		const ranked = liveRanked ?? (await rankLive(candidates, torrentHealth));
+		const [first, ...reserves] = await playSources(ranked);
+		if (!first) {
 			setAutoError("Ainda sem fontes com seeds — tenta daqui a pouco ou escolhe uma abaixo.");
 			return;
 		}
-		setAutoError(null);
-		try {
-			playTorrent(await ytsMagnetUrl(best.hash, best.title), best.title, {
-				file_idx: best.fileIdx ?? null,
-				file_name: best.fileName ?? null,
-			});
-		} catch {
-			setAutoError("Failed to build magnet link");
-		}
-	}, [best, playTorrent]);
+		onPlay({
+			key,
+			kind: "movie",
+			magnet: first.magnet,
+			hint: first.hint,
+			sourceLabel: first.label,
+			fallbacks: reserves,
+			title: displayTitle,
+			imdbCode: shown.imdb_code,
+			poster: shown.medium_cover_image || shown.small_cover_image,
+			startAt: resumeAt,
+		});
+	}, [
+		liveRanked,
+		candidates,
+		onPlay,
+		key,
+		displayTitle,
+		shown.imdb_code,
+		shown.medium_cover_image,
+		shown.small_cover_image,
+		resumeAt,
+	]);
 
 	return (
 		<>
@@ -378,7 +452,8 @@ function MovieDialog({ movie, onPlay }: { movie: YtsMovie; onPlay: (req: PlayReq
 					</Button>
 					{best && (
 						<span className="text-muted-foreground text-xs" title={best.title}>
-							melhor fonte: {best.quality || "?"} · {best.source} · {best.seeds} seeds ·{" "}
+							melhor fonte: {best.quality || "?"} · {best.source} ·{" "}
+							{best.live ? `🟢 ${best.seeds} seeds agora` : `${best.seeds} seeds`} ·{" "}
 							{best.size || "?"}
 						</span>
 					)}

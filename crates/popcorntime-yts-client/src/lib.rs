@@ -1,6 +1,7 @@
 pub mod cinemeta;
 pub mod client;
 pub mod consts;
+pub mod health;
 pub mod sources;
 pub mod types;
 

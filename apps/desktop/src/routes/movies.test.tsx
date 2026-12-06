@@ -213,6 +213,9 @@ describe("MoviesRoute", () => {
 					},
 				];
 			}
+			if (cmd === "torrent_health") {
+				return [{ hash: "a".repeat(40), seeds: 210, leechers: 55, trackers: 4 }];
+			}
 		});
 
 		const r = renderMovies();
@@ -221,6 +224,8 @@ describe("MoviesRoute", () => {
 			fireEvent.click(poster);
 		});
 		expect(await screen.findByText("13.2010.1080p.BluRay")).toBeInTheDocument();
+		// published 40 seeds; the trackers say 210 right now
+		expect(await screen.findByText("🟢 210 seeds agora · 55 a partilhar")).toBeInTheDocument();
 		expect(screen.getAllByText(/Torrentio · 1337x/).length).toBeGreaterThan(0);
 		expect(screen.queryByText("13 (2010) dup of YTS")).not.toBeInTheDocument();
 
@@ -334,6 +339,9 @@ describe("MoviesRoute", () => {
 				];
 			}
 			if (cmd === "yts_magnet_url") return `magnet:?xt=urn:btih:${(args as { hash: string }).hash}`;
+			if (cmd === "torrent_health") {
+				return [{ hash: "2".repeat(40), seeds: 300, leechers: 80, trackers: 5 }];
+			}
 			if (cmd === "stream_play") {
 				playArgs.push(args);
 				return {
@@ -358,7 +366,8 @@ describe("MoviesRoute", () => {
 			fireEvent.click(poster);
 		});
 		await act(async () => {});
-		expect(screen.getByText(/melhor fonte: 1080p · YTS · 90 seeds/)).toBeInTheDocument();
+		await act(async () => {});
+		expect(screen.getByText(/melhor fonte: 1080p · YTS · 🟢 300 seeds agora/)).toBeInTheDocument();
 		expect(screen.getByRole("button", { name: "🎬 Trailer" })).toBeInTheDocument();
 
 		await act(async () => {

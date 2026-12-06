@@ -18,7 +18,8 @@ import {
 	resumePosition,
 	useLibrary,
 } from "@/lib/library";
-import { episodeTag, pickBest } from "@/lib/pick";
+import { episodeTag, rankLive } from "@/lib/pick";
+import { playSources } from "@/lib/play-sources";
 import { ExtraSources, toCandidates } from "@/routes/movies";
 import {
 	type Episode,
@@ -28,7 +29,7 @@ import {
 	type SeriesSummary,
 	seriesCatalog,
 	seriesMeta,
-	ytsMagnetUrl,
+	torrentHealth,
 } from "@/tauri/yts";
 
 // Cinemeta `genre` values, labelled in PT-PT.
@@ -78,21 +79,21 @@ export async function requestForEpisode(
 	ep: Episode
 ): Promise<PlayRequest> {
 	const list = await episodeSources(show.id, show.name, ep.season, ep.episode);
-	const best = pickBest(toCandidates(list), { season: ep.season, episode: ep.episode });
-	if (!best) {
+	const which = { season: ep.season, episode: ep.episode };
+	// published seed counts can be days old: ask the trackers (~1 s)
+	const ranked = await rankLive(toCandidates(list), torrentHealth, which);
+	const [first, ...reserves] = await playSources(ranked, which);
+	if (!first) {
 		throw new Error(`Sem fontes com seeds para ${episodeTag(ep.season, ep.episode)}.`);
 	}
 	const key = episodeKey(show.id, ep.season, ep.episode);
 	return {
 		key,
 		kind: "episode",
-		magnet: await ytsMagnetUrl(best.hash, best.title),
-		hint: {
-			file_idx: best.fileIdx ?? null,
-			file_name: best.fileName ?? null,
-			season: ep.season,
-			episode: ep.episode,
-		},
+		magnet: first.magnet,
+		hint: first.hint,
+		sourceLabel: first.label,
+		fallbacks: reserves,
 		title: `${show.name} · ${episodeTag(ep.season, ep.episode)} · ${ep.title}`,
 		imdbCode: show.id,
 		poster: show.poster,
