@@ -321,14 +321,10 @@ export function Player({
 		setError(null);
 		setVideoError(false);
 		setStatus(null);
-		setSubs(null);
-		setSubId("");
-		setVtt(null);
+		// subtitles belong to the episode, not to the source: a source switch
+		// keeps them (they used to vanish after an automatic switch)
 		setCountdown(null);
 		setResumedAt(0);
-		setTranslation(null);
-		setWaitedOut(false);
-		setSkipWait(false);
 		trackRef.current = null;
 		setNative(null);
 		mpvAvailable()
@@ -440,6 +436,10 @@ export function Player({
 		let cancelled = false;
 		setSubs(null);
 		setSubId("");
+		setVtt(null);
+		setTranslation(null);
+		setWaitedOut(false);
+		setSkipWait(false);
 		subtitlesList(request.imdbCode, request.season, request.episode)
 			.then(list => {
 				if (cancelled) return;

@@ -23,6 +23,7 @@ let rate: Record<string, number> = {};
 let current = A;
 let bytes = 0;
 let neverStarts = false;
+let subtitleLists = 0;
 
 function mockEngine() {
 	mockIPC((cmd, args) => {
@@ -57,7 +58,11 @@ function mockEngine() {
 				peers: 3,
 			};
 		}
-		if (cmd === "subtitles_list") return [];
+		if (cmd === "subtitles_list") {
+			subtitleLists++;
+			return [{ id: "1", lang: "por", label: "Português (PT)", url: "https://subs/1" }];
+		}
+		if (cmd === "subtitle_vtt") return "WEBVTT\n\n1\n00:00:01.000 --> 00:00:02.000\nOlá\n";
 		return null;
 	});
 }
@@ -76,6 +81,7 @@ beforeEach(() => {
 	current = A;
 	bytes = 0;
 	neverStarts = false;
+	subtitleLists = 0;
 	resetLibrary();
 	resetMpvAvailable();
 	mockWindows("main");
@@ -109,6 +115,10 @@ describe("Player source switching", () => {
 			/Fonte lenta \(0,0 MB\/s; este ficheiro precisa de ~0,6 MB\/s\) — a passar para: 720p · 91 seeds/
 		);
 		expect(screen.getByTestId("source-label")).toHaveTextContent("KickassTorrents");
+		// the subtitle survives the switch (it used to vanish)
+		expect((screen.getByLabelText("Subtitles") as HTMLSelectElement).value).toBe("1");
+		expect(screen.getByText("+0.5s")).toBeInTheDocument();
+		expect(subtitleLists).toBe(1);
 		// the fallback engine is flagged
 		expect(screen.getByTestId("engine")).toHaveTextContent("⚠ motor de reserva");
 		// the fast one stays
