@@ -348,6 +348,24 @@ export async function subtitleVtt(url: string): Promise<string> {
 	return (await invoke("subtitle_vtt", { url })) as string;
 }
 
+export interface SubtitleFit {
+	/** best shift found, seconds to add to every line */
+	offset: number;
+	confidence: number;
+	/** the shift to apply (null: the fit isn't clear, or already in sync) */
+	shift: number | null;
+}
+
+/** Line a subtitle up with the speech of the file (one 5-min window per start). */
+export async function subtitleSync(
+	url: string,
+	vtt: string,
+	starts: number[]
+): Promise<SubtitleFit> {
+	const cues = parseVtt(vtt).map(c => ({ start: c.start, end: c.end }));
+	return (await invoke("subtitle_sync", { url, cues, starts })) as SubtitleFit;
+}
+
 export async function openInVlc(url: string, vtt?: string): Promise<void> {
 	await invoke("open_in_vlc", { url, vtt: vtt ?? null });
 }

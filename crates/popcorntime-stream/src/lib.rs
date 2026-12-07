@@ -11,6 +11,7 @@
 pub mod lt;
 pub mod opensubtitles;
 pub mod remux;
+pub mod subsync;
 pub mod subtitles;
 pub mod trailer;
 pub mod translate;

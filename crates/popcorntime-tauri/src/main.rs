@@ -45,6 +45,7 @@ fn main() {
       popcorntime_tauri::stream::stream_status,
       popcorntime_tauri::stream::subtitles_list,
       popcorntime_tauri::stream::subtitle_vtt,
+      popcorntime_tauri::stream::subtitle_sync,
       popcorntime_tauri::stream::open_in_vlc,
       popcorntime_tauri::stream::open_magnet,
       popcorntime_tauri::stream::trailer_url,

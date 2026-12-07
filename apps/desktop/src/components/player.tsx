@@ -17,6 +17,7 @@ import {
 	streamPlay,
 	streamStatus,
 	streamStop,
+	subtitleSync,
 	subtitlesList,
 	subtitleTranslateCancel,
 	subtitleTranslateProgress,
@@ -175,6 +176,10 @@ export function Player({
 	const [subId, setSubId] = useState<string>("");
 	const [vtt, setVtt] = useState<string | null>(null);
 	const [offset, setOffset] = useState(0);
+	// measured against the file's own speech (subtitle_sync); the manual
+	// ±0.5 s buttons add on top of it
+	const [autoOffset, setAutoOffset] = useState(0);
+	const [syncNote, setSyncNote] = useState<string | null>(null);
 	const [subError, setSubError] = useState<string | null>(null);
 	const [fullscreen, setFullscreen] = useState(false);
 	const [idle, setIdle] = useState(false);
@@ -398,7 +403,7 @@ export function Player({
 			} catch {
 				// ignore
 			}
-			applyCues(v, trackRef, vtt, offset - (i?.remuxed ? i.time_offset : 0));
+			applyCues(v, trackRef, vtt, offset + autoOffset - (i?.remuxed ? i.time_offset : 0));
 			return;
 		}
 		if (v && i && !i.remuxed && startAt > 0 && startAt < (duration() || Infinity) - 5) {
@@ -406,8 +411,13 @@ export function Player({
 			if (!(v instanceof MpvVideo)) v.currentTime = startAt;
 			setResumedAt(startAt);
 		}
-		applyCues(videoRef.current, trackRef, vtt, offset - (i?.remuxed ? i.time_offset : 0));
-	}, [startAt, duration, vtt, offset]);
+		applyCues(
+			videoRef.current,
+			trackRef,
+			vtt,
+			offset + autoOffset - (i?.remuxed ? i.time_offset : 0)
+		);
+	}, [startAt, duration, vtt, offset, autoOffset]);
 
 	// hide the "resumed" banner after a while
 	useEffect(() => {
@@ -540,13 +550,72 @@ export function Player({
 	// a new subtitle starts in sync (translation updates keep the offset)
 	useEffect(() => {
 		if (subId) setOffset(0);
+		setAutoOffset(0);
+		setSyncNote(null);
 	}, [subId]);
+
+	// line the subtitle up with the file's own speech: subtitles are timed
+	// for one release, and another release of the same episode (WEB vs
+	// BluRay) runs seconds apart. Native files only (the remux URL is HLS).
+	// First 5 minutes from where playback starts; if that isn't conclusive
+	// (an intro without dialogue), again with 10 more minutes once played.
+	const syncUrl = native && info && !info.remuxed ? info.url : null;
+	const hasVtt = vtt !== null;
+	const vttRef = useRef(vtt);
+	vttRef.current = vtt;
+	useEffect(() => {
+		if (!syncUrl || !hasVtt || !subId) return;
+		let cancelled = false;
+		let timer: ReturnType<typeof setInterval> | null = null;
+		const from = Math.max(0, Math.floor(startAt));
+		const run = (starts: number[], last: boolean) => {
+			const text = vttRef.current;
+			if (!text) return;
+			if (!last) setSyncNote("a sincronizar legendas…");
+			subtitleSync(syncUrl, text, starts)
+				.then(fit => {
+					if (cancelled) return;
+					if (fit.shift !== null) {
+						setAutoOffset(fit.shift);
+						setSyncNote(
+							`legendas sincronizadas ${fit.shift > 0 ? "+" : ""}${fit.shift.toFixed(1)}s`
+						);
+					} else if (Math.abs(fit.offset) < 0.3 || last) {
+						setSyncNote(null); // already in sync, or no clear answer: leave it
+					} else {
+						// not conclusive yet: retry with more speech once it's been played
+						timer = setInterval(() => {
+							const t = videoRef.current?.currentTime ?? 0;
+							if (t >= from + 900) {
+								if (timer) clearInterval(timer);
+								timer = null;
+								run([from, from + 600], true);
+							}
+						}, 5000);
+						setSyncNote(null);
+					}
+				})
+				.catch(() => {
+					if (!cancelled) setSyncNote(null);
+				});
+		};
+		run([from], false);
+		return () => {
+			cancelled = true;
+			if (timer) clearInterval(timer);
+		};
+	}, [syncUrl, hasVtt, subId, startAt]);
 
 	// (re)build cues whenever the text or the sync offset changes; remuxed
 	// streams start at time_offset, so cues shift back by it
 	useEffect(() => {
-		applyCues(videoRef.current, trackRef, vtt, offset - (info?.remuxed ? info.time_offset : 0));
-	}, [vtt, offset, info]);
+		applyCues(
+			videoRef.current,
+			trackRef,
+			vtt,
+			offset + autoOffset - (info?.remuxed ? info.time_offset : 0)
+		);
+	}, [vtt, offset, autoOffset, info]);
 
 	// live download stats, also while the stream is still being prepared
 	useEffect(() => {
@@ -865,6 +934,11 @@ export function Player({
 						<Button size="sm" variant="secondary" onClick={() => nudge(OFFSET_STEP)}>
 							+0.5s
 						</Button>
+						{syncNote && (
+							<span className="text-xs text-white/60" data-testid="sync-note">
+								{syncNote}
+							</span>
+						)}
 					</span>
 				)}
 				{next && (

@@ -28,7 +28,7 @@ typedef struct {
   int h;
   int internal_format;
 } mpv_opengl_fbo;
-enum { P_INVALID = 0, P_API_TYPE = 1, P_GL_INIT = 2, P_GL_FBO = 3, P_FLIP_Y = 4 };
+enum { P_INVALID = 0, P_API_TYPE = 1, P_GL_INIT = 2, P_GL_FBO = 3, P_FLIP_Y = 4, P_BLOCK_FOR_TARGET = 12 };
 
 static mpv_handle *(*m_create)(void);
 static int (*m_set_option_string)(mpv_handle *, const char *, const char *);
@@ -43,6 +43,7 @@ static int (*m_render_render)(mpv_render_context *, mpv_render_param *);
 static void (*m_render_set_update)(mpv_render_context *, void (*)(void *), void *);
 static uint64_t (*m_render_update)(mpv_render_context *);
 static void (*m_render_free)(mpv_render_context *);
+static void (*m_render_report_swap)(mpv_render_context *);
 
 static void *gl_lib;
 
@@ -77,6 +78,7 @@ static int load_libmpv(void) {
   SYM(m_render_set_update, "mpv_render_context_set_update_callback");
   SYM(m_render_update, "mpv_render_context_update");
   SYM(m_render_free, "mpv_render_context_free");
+  SYM(m_render_report_swap, "mpv_render_context_report_swap");
 #undef SYM
   state = 1;
   return 1;
@@ -89,6 +91,11 @@ static void *get_proc(void *ctx, const char *name) {
 
 @interface PTVideoLayer : CAOpenGLLayer
 @property(nonatomic) mpv_handle *mpv;
+/// frames are drawn here, never on the main thread: the main thread also
+/// runs the web UI, and any hiccup there used to show up as judder
+@property(nonatomic, strong) dispatch_queue_t renderQueue;
+@property(nonatomic, strong) NSLock *drawLock;
+@property(nonatomic) CVDisplayLinkRef link;
 @property(nonatomic) mpv_render_context *rc;
 @property(nonatomic, copy) NSString *pendingURL;
 @property(nonatomic) double pendingStart;
@@ -97,12 +104,37 @@ static void *get_proc(void *ctx, const char *name) {
 
 static void on_update(void *ctx) {
   PTVideoLayer *layer = (__bridge PTVideoLayer *)ctx;
-  dispatch_async(dispatch_get_main_queue(), ^{
-    [layer setNeedsDisplay];
+  dispatch_async(layer.renderQueue, ^{
+    [layer display];
+    [CATransaction flush];
   });
 }
 
+static CVReturn on_vsync(CVDisplayLinkRef l, const CVTimeStamp *now, const CVTimeStamp *out,
+                         CVOptionFlags f, CVOptionFlags *fo, void *ctx) {
+  PTVideoLayer *layer = (__bridge PTVideoLayer *)ctx;
+  mpv_render_context *rc = layer.rc;
+  if (rc) m_render_report_swap(rc);  // tells mpv where the screen's refresh is
+  return kCVReturnSuccess;
+}
+
 @implementation PTVideoLayer
+- (instancetype)init {
+  if ((self = [super init])) {
+    _renderQueue = dispatch_queue_create("popcorntime.mpv.render", DISPATCH_QUEUE_SERIAL);
+    dispatch_set_target_queue(_renderQueue, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0));
+    _drawLock = [NSLock new];
+  }
+  return self;
+}
+
+// the render queue and the main thread (resize) can both ask for a frame
+- (void)display {
+  [self.drawLock lock];
+  [super display];
+  [self.drawLock unlock];
+}
+
 - (CGLPixelFormatObj)copyCGLPixelFormatForDisplayMask:(uint32_t)mask {
   CGLPixelFormatAttribute attrs[] = {kCGLPFAOpenGLProfile,
                                      (CGLPixelFormatAttribute)kCGLOGLPVersion_3_2_Core,
@@ -158,8 +190,9 @@ static void on_update(void *ctx) {
   if (self.rc) {
     m_render_update(self.rc);
     mpv_opengl_fbo target = {fbo, vp[2], vp[3], 0};
-    int flip = 1;
-    mpv_render_param params[] = {{P_GL_FBO, &target}, {P_FLIP_Y, &flip}, {P_INVALID, NULL}};
+    int flip = 1, block = 0;  // timing comes from the display link (report_swap), not a sleep
+    mpv_render_param params[] = {
+        {P_GL_FBO, &target}, {P_FLIP_Y, &flip}, {P_BLOCK_FOR_TARGET, &block}, {P_INVALID, NULL}};
     m_render_render(self.rc, params);
   } else {
     glClearColor(0, 0, 0, 1);
@@ -236,6 +269,15 @@ void *pt_mpv_attach(void *webview) {
   m_set_option_string(mpv, "ytdl", "no");
   m_set_option_string(mpv, "terminal", "no");
   m_set_option_string(mpv, "pause", "yes");  // the UI starts it when subtitles are ready
+  // frames paced to the screen's refresh (24 fps on 60/100/120 Hz without
+  // judder); audio is resampled by <1% to stay in step
+  m_set_option_string(mpv, "video-sync", "display-resample");
+  NSScreen *screen = wk.window.screen ?: NSScreen.mainScreen;
+  if (@available(macOS 12.0, *)) {
+    char fps[16];
+    snprintf(fps, sizeof fps, "%ld", (long)screen.maximumFramesPerSecond);
+    m_set_option_string(mpv, "display-fps-override", fps);
+  }
   if (m_initialize(mpv) < 0) {
     m_terminate_destroy(mpv);
     return NULL;
@@ -256,6 +298,14 @@ void *pt_mpv_attach(void *webview) {
   // let the video show through the transparent parts of the page
   [wk setValue:@NO forKey:@"drawsBackground"];
   [layer setNeedsDisplay];
+  CVDisplayLinkRef link = NULL;
+  if (CVDisplayLinkCreateWithActiveCGDisplays(&link) == kCVReturnSuccess) {
+    NSNumber *sid = screen.deviceDescription[@"NSScreenNumber"];
+    if (sid) CVDisplayLinkSetCurrentCGDisplay(link, sid.unsignedIntValue);
+    CVDisplayLinkSetOutputCallback(link, on_vsync, (__bridge void *)layer);
+    CVDisplayLinkStart(link);
+    layer.link = link;
+  }
 
   PTMpv *h = calloc(1, sizeof(PTMpv));
   h->mpv = mpv;
@@ -278,10 +328,18 @@ void pt_mpv_detach(void *handle) {
   if (!h) return;
   PTVideoView *view = (__bridge_transfer PTVideoView *)h->view;
   PTVideoLayer *layer = view.videoLayer;
+  if (layer.link) {
+    CVDisplayLinkStop(layer.link);
+    CVDisplayLinkRelease(layer.link);
+    layer.link = NULL;
+  }
   if (layer.rc) {
     m_render_set_update(layer.rc, NULL, NULL);
+    dispatch_sync(layer.renderQueue, ^{});  // let a frame in flight finish
+    [layer.drawLock lock];
     m_render_free(layer.rc);
     layer.rc = NULL;
+    [layer.drawLock unlock];
   }
   layer.mpv = NULL;
   [view removeFromSuperview];

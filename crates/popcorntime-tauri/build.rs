@@ -9,7 +9,7 @@ fn main() {
       .flag("-fobjc-arc")
       .flag("-Wno-deprecated-declarations")
       .compile("pt_mpv_view");
-    for fw in ["Cocoa", "QuartzCore", "OpenGL", "WebKit"] {
+    for fw in ["Cocoa", "QuartzCore", "OpenGL", "WebKit", "CoreVideo"] {
       println!("cargo:rustc-link-lib=framework={fw}");
     }
   }

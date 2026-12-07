@@ -23,6 +23,8 @@ interface Call {
 }
 let calls: Call[] = [];
 let mpv: { time_pos: number; paused: boolean; no_video: boolean; eof: boolean };
+let vttText = "WEBVTT\n\n1\n00:30:06.000 --> 00:30:09.000\nOlá, Harry.\n";
+let fit: { offset: number; confidence: number; shift: number | null } | null = null;
 
 function mockNative() {
 	mockIPC((cmd, args) => {
@@ -63,9 +65,8 @@ function mockNative() {
 		if (cmd === "subtitles_list") {
 			return [{ id: "1", lang: "por", label: "Português (PT)", url: "https://subs/1" }];
 		}
-		if (cmd === "subtitle_vtt") {
-			return "WEBVTT\n\n1\n00:30:06.000 --> 00:30:09.000\nOlá, Harry.\n";
-		}
+		if (cmd === "subtitle_vtt") return vttText;
+		if (cmd === "subtitle_sync") return fit;
 		return null;
 	});
 }
@@ -78,6 +79,8 @@ const tick = async (ms: number) => {
 
 beforeEach(() => {
 	calls = [];
+	vttText = "WEBVTT\n\n1\n00:30:06.000 --> 00:30:09.000\nOlá, Harry.\n";
+	fit = null;
 	mpv = { time_pos: 1806, paused: true, no_video: false, eof: false };
 	resetLibrary();
 	resetMpvAvailable();
@@ -144,6 +147,35 @@ describe("Player with the native mpv video", () => {
 		const plays = calls.filter(c => c.cmd === "stream_play");
 		expect(plays.map(p => p.args.direct)).toEqual([true, false]);
 		expect(calls.some(c => c.cmd === "mpv_close")).toBe(true);
+		r.unmount();
+	});
+
+	it("moves a subtitle timed for another release onto the file's speech", async () => {
+		mockNative();
+		// the line is said at 30:06 but this subtitle has it at 30:09
+		vttText = "WEBVTT\n\n1\n00:30:09.000 --> 00:30:12.000\nOlá, Harry.\n";
+		fit = { offset: -3, confidence: 4.2, shift: -3 };
+		const r = render(<Player request={REQ} onClose={() => {}} />);
+		await tick(50);
+		await tick(700);
+		const sync = calls.find(c => c.cmd === "subtitle_sync");
+		expect(sync?.args).toEqual({ url: RAW, cues: [{ start: 1809, end: 1812 }], starts: [1806] });
+		expect(await screen.findByTestId("native-cue")).toHaveTextContent("Olá, Harry.");
+		expect(screen.getByTestId("sync-note")).toHaveTextContent("legendas sincronizadas -3.0s");
+		r.unmount();
+	});
+
+	it("leaves the subtitle alone when the fit isn't clear", async () => {
+		mockNative();
+		vttText = "WEBVTT\n\n1\n00:30:09.000 --> 00:30:12.000\nOlá, Harry.\n";
+		fit = { offset: -3, confidence: 2.1, shift: null };
+		const r = render(<Player request={REQ} onClose={() => {}} />);
+		await tick(50);
+		await tick(700);
+		expect(calls.some(c => c.cmd === "subtitle_sync")).toBe(true);
+		// still at 30:06: the line (30:09) isn't up yet
+		expect(screen.queryByTestId("native-cue")).toBeNull();
+		expect(screen.queryByTestId("sync-note")).toBeNull();
 		r.unmount();
 	});
 });

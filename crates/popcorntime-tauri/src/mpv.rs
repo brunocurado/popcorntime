@@ -179,7 +179,9 @@ pub async fn mpv_close(
 }
 
 /// Set an mpv property (`pause`, `volume`, `mute`, `video-margin-ratio-top`…).
-#[tauri::command]
+/// `async`: plain Tauri commands run on the main thread, which also paints
+/// the window — every poll used to steal time from the video there.
+#[tauri::command(async)]
 #[specta::specta]
 pub fn mpv_set(
   state: tauri::State<'_, MpvState>,
@@ -200,7 +202,7 @@ pub fn mpv_set(
 }
 
 /// Seek to an absolute film position in seconds.
-#[tauri::command]
+#[tauri::command(async)]
 #[specta::specta]
 pub fn mpv_seek(state: tauri::State<'_, MpvState>, seconds: f64) -> Result<(), Error> {
   #[cfg(target_os = "macos")]
@@ -214,7 +216,7 @@ pub fn mpv_seek(state: tauri::State<'_, MpvState>, seconds: f64) -> Result<(), E
   Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 #[specta::specta]
 pub fn mpv_status(state: tauri::State<'_, MpvState>) -> Option<MpvStatus> {
   #[cfg(target_os = "macos")]

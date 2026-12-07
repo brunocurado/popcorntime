@@ -196,6 +196,51 @@ async fn fetch_any_vtt(state: &StreamState, url: &str) -> anyhow::Result<String>
   popcorntime_stream::subtitles::fetch_vtt(url).await
 }
 
+/// A subtitle line's time span (seconds), for [`subtitle_sync`].
+#[derive(Debug, Clone, Copy, serde::Deserialize, specta::Type)]
+pub struct CueSpan {
+  pub start: f64,
+  pub end: f64,
+}
+
+#[derive(Debug, Clone, Copy, serde::Serialize, specta::Type)]
+pub struct SubtitleFit {
+  /// best shift found (seconds to add to every line)
+  pub offset: f64,
+  pub confidence: f64,
+  /// the shift to apply, when the fit is clear and worth it
+  pub shift: Option<f64>,
+}
+
+/// Line a subtitle up with the speech of the file at `url` (one 5-minute
+/// window per entry of `starts`). Subtitles timed for another release of
+/// the episode run seconds late or early; this measures by how much.
+#[tauri::command(async)]
+#[specta::specta]
+#[instrument(skip(cues), fields(cues = cues.len()), err(Debug))]
+pub async fn subtitle_sync(
+  url: String,
+  cues: Vec<CueSpan>,
+  starts: Vec<f64>,
+) -> Result<SubtitleFit, Error> {
+  use popcorntime_stream::subsync::{sync, Span};
+  let spans: Vec<Span> = cues
+    .iter()
+    .map(|c| Span {
+      start: c.start,
+      end: c.end,
+    })
+    .collect();
+  let fit = sync(&url, &spans, &starts).await?;
+  let shift = fit.shift();
+  tracing::info!(offset = fit.offset, confidence = fit.confidence, applied = ?shift, "subtitle sync");
+  Ok(SubtitleFit {
+    offset: fit.offset,
+    confidence: fit.confidence,
+    shift,
+  })
+}
+
 static TRANSLATION_IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Translate an English subtitle to Portuguese on the Mac, starting at
