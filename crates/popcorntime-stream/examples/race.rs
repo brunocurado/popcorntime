@@ -26,8 +26,8 @@ async fn main() -> anyhow::Result<()> {
   println!("RACE first : {}", show(&r1));
   println!("RACE second: {}", show(&r2));
   tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-  println!("RACE torrents in session: {}", e.torrent_count());
+  println!("RACE torrents in session: {}", e.torrent_count().await);
   e.stop().await?;
-  println!("RACE after stop: {}", e.torrent_count());
+  println!("RACE after stop: {}", e.torrent_count().await);
   Ok(())
 }

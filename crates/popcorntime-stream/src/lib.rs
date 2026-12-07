@@ -1,4 +1,4 @@
-//! In-app torrent streaming (librqbit) plus subtitles (OpenSubtitles).
+//! In-app torrent streaming (libtorrent, librqbit as fallback) plus subtitles.
 //!
 //! One movie at a time: `play` drops whatever was streaming before (files
 //! included), so the cache never holds more than the current film. The cache
@@ -8,6 +8,7 @@
 //! ffmpeg into HLS (fMP4 segments) under `<cache>/hls`, served on a second
 //! local port; video is copied when it is H.264/HEVC, audio becomes AAC.
 
+pub mod lt;
 pub mod opensubtitles;
 pub mod remux;
 pub mod subtitles;
@@ -24,10 +25,7 @@ use librqbit::{
 };
 use serde::{Deserialize, Serialize};
 use std::{path::PathBuf, sync::Arc};
-use tokio::{
-  io::{AsyncReadExt, AsyncSeekExt},
-  sync::Mutex,
-};
+use tokio::sync::Mutex;
 
 /// Hard ceiling for one streamed file (agreed cache budget).
 pub const CACHE_CAP_BYTES: u64 = 8 * 1024 * 1024 * 1024;
@@ -59,6 +57,8 @@ pub struct StreamInfo {
   pub duration: f64,
   /// Why the remux didn't start (dead swarm, missing ffmpeg…), for the UI.
   pub remux_error: Option<String>,
+  /// "libtorrent" or "librqbit" (the fallback when libtorrent is missing)
+  pub engine: String,
 }
 
 /// Which file to stream inside a multi-file torrent (season packs).
@@ -79,16 +79,37 @@ pub struct StreamStatus {
   pub peers: u32,
 }
 
+/// Which torrent library does the downloading.
+enum Backend {
+  /// libtorrent through `ltstream.py` (TCP only) — the fast one
+  Lt(lt::LtHelper),
+  /// librqbit in-process — used when libtorrent isn't installed
+  Rq {
+    api: Api,
+    session: Arc<Session>,
+    port: u16,
+  },
+}
+
+struct Current {
+  id: usize,
+  idx: u32,
+  /// libtorrent info-hash (empty for librqbit)
+  key: String,
+  /// the file over HTTP (Range-capable)
+  url: String,
+}
+
 pub struct StreamEngine {
-  api: Api,
-  session: Arc<Session>,
-  port: u16,
+  backend: Backend,
   hls_port: u16,
   dir: PathBuf,
-  current: Mutex<Option<(usize, u32)>>,
+  current: Mutex<Option<Current>>,
   remux: Mutex<Option<remux::Remux>>,
   /// bumped by every play(): only the newest request may own the stream
   generation: std::sync::atomic::AtomicU64,
+  /// stream ids for libtorrent (librqbit has its own)
+  next_id: std::sync::atomic::AtomicUsize,
 }
 
 fn ext_of(name: &str) -> String {
@@ -195,15 +216,47 @@ impl Listen {
 }
 
 impl StreamEngine {
-  /// Start the session and its read-only HTTP stream server on 127.0.0.1.
+  /// libtorrent when Homebrew's libtorrent is installed, else librqbit.
   pub async fn start(dir: PathBuf) -> Result<Arc<Self>> {
     Self::start_with(dir, Listen::TcpAndUtp).await
   }
 
+  /// `listen` only applies to the librqbit fallback. `PT_ENGINE=librqbit`
+  /// forces the fallback (tests, comparisons).
   pub async fn start_with(dir: PathBuf, listen: Listen) -> Result<Arc<Self>> {
     wipe(&dir).await;
+    let want_rq = std::env::var("PT_ENGINE").as_deref() == Ok("librqbit");
+    let lt = if want_rq {
+      None
+    } else {
+      match lt::LtHelper::spawn(&dir.join("lt")).await {
+        Ok(h) => Some(h),
+        Err(e) => {
+          tracing::warn!("libtorrent unavailable, using librqbit: {e:#}");
+          None
+        }
+      }
+    };
+    let backend = match lt {
+      Some(h) => Backend::Lt(h),
+      None => Self::start_rqbit(&dir, listen).await?,
+    };
+    let hls_port = remux::serve_dir(dir.join("hls")).await?;
+    tracing::info!(hls_port, engine = %Self::name_of(&backend), dir = %dir.display(), "stream engine ready");
+    Ok(Arc::new(Self {
+      backend,
+      hls_port,
+      dir,
+      current: Mutex::new(None),
+      remux: Mutex::new(None),
+      generation: std::sync::atomic::AtomicU64::new(0),
+      next_id: std::sync::atomic::AtomicUsize::new(1),
+    }))
+  }
+
+  async fn start_rqbit(dir: &std::path::Path, listen: Listen) -> Result<Backend> {
     let session = Session::new_with_opts(
-      dir.clone(),
+      dir.to_path_buf(),
       SessionOptions {
         fastresume: false,
         persistence: None,
@@ -243,45 +296,69 @@ impl StreamEngine {
         tracing::error!("stream server stopped: {e:#}");
       }
     });
-    let hls_port = remux::serve_dir(dir.join("hls")).await?;
-    tracing::info!(port, hls_port, dir = %dir.display(), "stream engine ready");
-    Ok(Arc::new(Self {
-      api,
-      session,
-      port,
-      hls_port,
-      dir,
-      current: Mutex::new(None),
-      remux: Mutex::new(None),
-      generation: std::sync::atomic::AtomicU64::new(0),
-    }))
+    Ok(Backend::Rq { api, session, port })
   }
 
-  pub fn port(&self) -> u16 {
-    self.port
+  fn name_of(b: &Backend) -> &'static str {
+    match b {
+      Backend::Lt(_) => "libtorrent",
+      Backend::Rq { .. } => "librqbit",
+    }
   }
 
-  /// Torrents alive in the session (should be 0 or 1).
-  pub fn torrent_count(&self) -> usize {
-    self.api.api_torrent_list().torrents.len()
+  /// "libtorrent" or "librqbit".
+  pub fn engine_name(&self) -> &'static str {
+    Self::name_of(&self.backend)
   }
 
-  /// Drop the current torrent and its files. With `only`, nothing happens
-  /// unless that torrent is still the current one (a late stop from a closed
-  /// player must not kill the next episode).
+  /// Torrents alive in the engine (should be 0 or 1).
+  pub async fn torrent_count(&self) -> usize {
+    match &self.backend {
+      Backend::Lt(h) => h.list().await.map(|v| v.len()).unwrap_or(0),
+      Backend::Rq { api, .. } => api.api_torrent_list().torrents.len(),
+    }
+  }
+
+  /// Drop every torrent except the current one (a switched-away source may
+  /// still be running).
+  async fn drop_others(&self, keep_id: Option<usize>, keep_key: Option<&str>) {
+    match &self.backend {
+      Backend::Lt(h) => {
+        for other in h.list().await.unwrap_or_default() {
+          if Some(other.as_str()) != keep_key {
+            tracing::info!(other, "dropping a leftover torrent");
+            let _ = h.remove(&other).await;
+          }
+        }
+      }
+      Backend::Rq { api, session, .. } => {
+        let others: Vec<usize> = api
+          .api_torrent_list()
+          .torrents
+          .iter()
+          .filter_map(|t| t.id)
+          .filter(|&o| Some(o) != keep_id)
+          .collect();
+        for other in others {
+          tracing::info!(other, "dropping a leftover torrent");
+          let _ = session.delete(TorrentIdOrHash::Id(other), true).await;
+        }
+      }
+    }
+  }
+
+  /// Drop the current torrent and its files. With `only`, a stop for an older
+  /// stream (a closed player, a source we switched away from) drops that one
+  /// and never the stream playing now.
   pub async fn stop_if(&self, only: Option<u32>) -> Result<()> {
     {
       let cur = self.current.lock().await;
-      if let (Some(want), Some((id, _))) = (only, *cur)
-        && want as usize != id
+      if let (Some(want), Some(c)) = (only, cur.as_ref())
+        && want as usize != c.id
       {
-        // an older stream (e.g. a source we switched away from) may still be
-        // running: drop that one only
+        let (id, key) = (c.id, c.key.clone());
         drop(cur);
-        let _ = self
-          .session
-          .delete(TorrentIdOrHash::Id(want as usize), true)
-          .await;
+        self.drop_others(Some(id), Some(&key)).await;
         return Ok(());
       }
     }
@@ -293,12 +370,14 @@ impl StreamEngine {
     if let Some(r) = self.remux.lock().await.take() {
       r.kill().await;
     }
-    if let Some((id, _)) = self.current.lock().await.take() {
-      self
-        .session
-        .delete(TorrentIdOrHash::Id(id), true)
-        .await
-        .context("failed to drop torrent")?;
+    if let Some(c) = self.current.lock().await.take() {
+      match &self.backend {
+        Backend::Lt(h) => h.remove(&c.key).await.context("failed to drop torrent")?,
+        Backend::Rq { session, .. } => session
+          .delete(TorrentIdOrHash::Id(c.id), true)
+          .await
+          .context("failed to drop torrent")?,
+      }
     }
     wipe(&self.dir).await;
     Ok(())
@@ -316,90 +395,126 @@ impl StreamEngine {
     use std::sync::atomic::Ordering;
     let mine = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
     self.stop().await?;
-    let listed = self
-      .session
-      .add_torrent(
-        AddTorrent::from_url(magnet),
-        Some(AddTorrentOptions {
-          list_only: true,
-          ..Default::default()
-        }),
-      )
-      .await
-      .context("could not read torrent metadata (no peers?)")?;
-    let AddTorrentResponse::ListOnly(list) = listed else {
-      anyhow::bail!("unexpected response while listing torrent");
-    };
-    let files: Vec<(String, u64)> = list
-      .info
-      .iter_file_details()
-      .map(|d| (d.filename.to_string(), d.len))
-      .collect();
-    let idx = pick_file(&files, hint).context(match (hint.season, hint.episode) {
+    let no_file = || match (hint.season, hint.episode) {
       (Some(s), Some(e)) => format!("this torrent has no file for S{s:02}E{e:02}"),
       _ => "this torrent has no video file".to_string(),
-    })?;
-    let (name, size) = files[idx].clone();
-    anyhow::ensure!(
-      size <= CACHE_CAP_BYTES,
-      "file is {:.1} GB, above the {} GB cache cap — pick a lighter version",
-      size as f64 / 1e9,
-      CACHE_CAP_BYTES / (1024 * 1024 * 1024)
-    );
-    let added = self
-      .session
-      .add_torrent(
-        AddTorrent::from_url(magnet),
-        Some(AddTorrentOptions {
-          only_files: Some(vec![idx]),
-          overwrite: true,
-          ..Default::default()
-        }),
-      )
-      .await
-      .context("failed to start torrent")?;
-    let id = match added {
-      AddTorrentResponse::Added(id, _) | AddTorrentResponse::AlreadyManaged(id, _) => id,
-      AddTorrentResponse::ListOnly(_) => anyhow::bail!("torrent was only listed"),
     };
-    // A newer play() started while this one waited for peers: it owns the
-    // stream. Without this the late one took over and the newer torrent kept
-    // downloading in the background, splitting the bandwidth.
-    if self.generation.load(Ordering::SeqCst) != mine {
-      let _ = self.session.delete(TorrentIdOrHash::Id(id), true).await;
-      anyhow::bail!("superseded by a newer stream");
-    }
-    // one stream at a time: drop anything else still in the session
-    let others: Vec<usize> = self
-      .api
-      .api_torrent_list()
-      .torrents
-      .iter()
-      .filter_map(|t| t.id)
-      .filter(|&other| other != id)
-      .collect();
-    for other in others {
-      tracing::info!(other, "dropping a leftover torrent");
-      let _ = self.session.delete(TorrentIdOrHash::Id(other), true).await;
-    }
-    *self.current.lock().await = Some((id, idx as u32));
-    let short = basename(&name).to_string();
-    let url = format!(
-      "http://127.0.0.1:{}/torrents/{id}/stream/{idx}/{}",
-      self.port,
-      url::form_urlencoded::byte_serialize(short.as_bytes()).collect::<String>()
-    );
+    let too_big = |size: u64| {
+      anyhow::anyhow!(
+        "file is {:.1} GB, above the {} GB cache cap — pick a lighter version",
+        size as f64 / 1e9,
+        CACHE_CAP_BYTES / (1024 * 1024 * 1024)
+      )
+    };
+    let (cur, name, size) = match &self.backend {
+      Backend::Lt(h) => {
+        let (key, files) = h.add(magnet).await?;
+        let picked = pick_file(&files, hint);
+        let Some(idx) = picked else {
+          let _ = h.remove(&key).await;
+          anyhow::bail!(no_file());
+        };
+        let (name, size) = files[idx].clone();
+        if size > CACHE_CAP_BYTES {
+          let _ = h.remove(&key).await;
+          return Err(too_big(size));
+        }
+        // a newer play() started while this one waited for peers: it owns
+        // the stream (otherwise two torrents split the bandwidth)
+        if self.generation.load(Ordering::SeqCst) != mine {
+          let _ = h.remove(&key).await;
+          anyhow::bail!("superseded by a newer stream");
+        }
+        h.select(&key, idx as u32).await?;
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let url = h.stream_url(&key, idx as u32, basename(&name));
+        (
+          Current {
+            id,
+            idx: idx as u32,
+            key,
+            url,
+          },
+          name,
+          size,
+        )
+      }
+      Backend::Rq { session, port, .. } => {
+        let listed = session
+          .add_torrent(
+            AddTorrent::from_url(magnet),
+            Some(AddTorrentOptions {
+              list_only: true,
+              ..Default::default()
+            }),
+          )
+          .await
+          .context("could not read torrent metadata (no peers?)")?;
+        let AddTorrentResponse::ListOnly(list) = listed else {
+          anyhow::bail!("unexpected response while listing torrent");
+        };
+        let files: Vec<(String, u64)> = list
+          .info
+          .iter_file_details()
+          .map(|d| (d.filename.to_string(), d.len))
+          .collect();
+        let idx = pick_file(&files, hint).with_context(no_file)?;
+        let (name, size) = files[idx].clone();
+        if size > CACHE_CAP_BYTES {
+          return Err(too_big(size));
+        }
+        let added = session
+          .add_torrent(
+            AddTorrent::from_url(magnet),
+            Some(AddTorrentOptions {
+              only_files: Some(vec![idx]),
+              overwrite: true,
+              ..Default::default()
+            }),
+          )
+          .await
+          .context("failed to start torrent")?;
+        let id = match added {
+          AddTorrentResponse::Added(id, _) | AddTorrentResponse::AlreadyManaged(id, _) => id,
+          AddTorrentResponse::ListOnly(_) => anyhow::bail!("torrent was only listed"),
+        };
+        if self.generation.load(Ordering::SeqCst) != mine {
+          let _ = session.delete(TorrentIdOrHash::Id(id), true).await;
+          anyhow::bail!("superseded by a newer stream");
+        }
+        let short = basename(&name).to_string();
+        let url = format!(
+          "http://127.0.0.1:{port}/torrents/{id}/stream/{idx}/{}",
+          url::form_urlencoded::byte_serialize(short.as_bytes()).collect::<String>()
+        );
+        (
+          Current {
+            id,
+            idx: idx as u32,
+            key: String::new(),
+            url,
+          },
+          name,
+          size,
+        )
+      }
+    };
+    // one stream at a time: drop anything else still running
+    self.drop_others(Some(cur.id), Some(&cur.key)).await;
+    let (id, idx, url) = (cur.id, cur.idx, cur.url.clone());
+    *self.current.lock().await = Some(cur);
     let mut info = StreamInfo {
       torrent_id: id as u32,
-      file_index: idx as u32,
+      file_index: idx,
       play_url: None,
       in_app: false,
       remuxed: false,
       time_offset: 0.0,
       duration: 0.0,
       remux_error: None,
+      engine: self.engine_name().to_string(),
       url,
-      file_name: short,
+      file_name: basename(&name).to_string(),
       file_size: size as f64,
     };
     // `direct`: the native player (mpv) reads anything, no conversion
@@ -436,39 +551,78 @@ impl StreamEngine {
   }
 
   pub async fn status(&self) -> Result<Option<StreamStatus>> {
-    let Some((id, _)) = *self.current.lock().await else {
-      return Ok(None);
+    let (id, key) = match self.current.lock().await.as_ref() {
+      Some(c) => (c.id, c.key.clone()),
+      None => return Ok(None),
     };
-    let s = self.api.api_stats_v1(TorrentIdOrHash::Id(id))?;
-    let (mbps, peers) = s
-      .live
-      .as_ref()
-      .map(|l| (l.download_speed.mbps, l.snapshot.peer_stats.live))
-      .unwrap_or((0.0, 0));
-    Ok(Some(StreamStatus {
-      state: s.state.to_string(),
-      progress_bytes: s.progress_bytes as f64,
-      total_bytes: s.total_bytes as f64,
-      download_mbps: mbps,
-      peers,
-    }))
+    match &self.backend {
+      Backend::Lt(h) => Ok(h.status(&key).await?.map(|s| StreamStatus {
+        state: s.state,
+        progress_bytes: s.progress_bytes,
+        total_bytes: s.total_bytes,
+        download_mbps: s.download_rate / (1024.0 * 1024.0),
+        peers: s.peers,
+      })),
+      Backend::Rq { api, .. } => {
+        let s = api.api_stats_v1(TorrentIdOrHash::Id(id))?;
+        let (mbps, peers) = s
+          .live
+          .as_ref()
+          .map(|l| (l.download_speed.mbps, l.snapshot.peer_stats.live))
+          .unwrap_or((0.0, 0));
+        Ok(Some(StreamStatus {
+          state: s.state.to_string(),
+          progress_bytes: s.progress_bytes as f64,
+          total_bytes: s.total_bytes as f64,
+          download_mbps: mbps,
+          peers,
+        }))
+      }
+    }
   }
 
-  /// OpenSubtitles hash of the current file (size + first/last 64 KiB).
+  /// OpenSubtitles hash of the current file (size + first/last 64 KiB),
+  /// read through the stream URL like a player would.
   pub async fn current_osdb_hash(&self) -> Result<(String, u64)> {
-    let (id, idx) = self.current.lock().await.context("nothing is streaming")?;
-    let mut stream = self
-      .api
-      .api_stream(TorrentIdOrHash::Id(id), idx as usize)
-      .await?;
-    let len = stream.len();
+    let url = self
+      .current
+      .lock()
+      .await
+      .as_ref()
+      .map(|c| c.url.clone())
+      .context("nothing is streaming")?;
+    let client = reqwest::Client::builder().no_proxy().build()?;
+    let get = |range: String| {
+      let (client, url) = (client.clone(), url.clone());
+      async move {
+        let r = client
+          .get(&url)
+          .header("Range", range)
+          .timeout(std::time::Duration::from_secs(180))
+          .send()
+          .await?
+          .error_for_status()?;
+        let total = r
+          .headers()
+          .get("content-range")
+          .and_then(|v| v.to_str().ok())
+          .and_then(|v| v.rsplit('/').next())
+          .and_then(|v| v.parse::<u64>().ok());
+        anyhow::Ok((total, r.bytes().await?.to_vec()))
+      }
+    };
+    let (total, head) = get("bytes=0-65535".to_string()).await?;
+    let len = total.context("no Content-Range from the stream server")?;
     let chunk = 65536u64.min(len);
-    let mut head = vec![0u8; chunk as usize];
-    stream.read_exact(&mut head).await?;
-    stream.seek(std::io::SeekFrom::Start(len - chunk)).await?;
-    let mut tail = vec![0u8; chunk as usize];
-    stream.read_exact(&mut tail).await?;
-    Ok((subtitles::osdb_hash(len, &head, &tail), len))
+    let (_, tail) = get(format!("bytes={}-{}", len - chunk, len - 1)).await?;
+    anyhow::ensure!(
+      head.len() as u64 >= chunk && tail.len() as u64 >= chunk,
+      "short read"
+    );
+    Ok((
+      subtitles::osdb_hash(len, &head[..chunk as usize], &tail[..chunk as usize]),
+      len,
+    ))
   }
 }
 

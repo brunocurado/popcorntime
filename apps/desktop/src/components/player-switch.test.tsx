@@ -44,6 +44,7 @@ function mockEngine() {
 				remuxed: false,
 				time_offset: 0,
 				duration: 0,
+				engine: m === A ? "libtorrent" : "librqbit",
 			};
 		}
 		if (cmd === "stream_status") {
@@ -100,6 +101,7 @@ describe("Player source switching", () => {
 		await seconds(2);
 		expect(plays).toEqual([A]);
 		expect(screen.getByTestId("source-label")).toHaveTextContent("376 seeds agora");
+		expect(screen.getByTestId("engine")).toHaveTextContent("libtorrent");
 
 		await seconds(30);
 		expect(plays).toEqual([A, B]);
@@ -107,6 +109,8 @@ describe("Player source switching", () => {
 			/Fonte lenta \(0,0 MB\/s; este ficheiro precisa de ~0,6 MB\/s\) — a passar para: 720p · 91 seeds/
 		);
 		expect(screen.getByTestId("source-label")).toHaveTextContent("KickassTorrents");
+		// the fallback engine is flagged
+		expect(screen.getByTestId("engine")).toHaveTextContent("⚠ motor de reserva");
 		// the fast one stays
 		await seconds(40);
 		expect(plays).toEqual([A, B]);

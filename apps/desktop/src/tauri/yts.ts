@@ -287,6 +287,8 @@ export interface StreamInfo {
 	duration: number;
 	/** why the in-app conversion didn't start, if it didn't */
 	remux_error?: string | null;
+	/** torrent library: "libtorrent", or "librqbit" when libtorrent is missing */
+	engine?: string;
 }
 
 export interface StreamStatus {

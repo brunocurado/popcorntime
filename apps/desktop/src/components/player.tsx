@@ -779,6 +779,19 @@ export function Player({
 						{current.label}
 					</span>
 				)}
+				{info?.engine && (
+					<span
+						className={`text-xs ${info.engine === "librqbit" ? "text-amber-300" : "text-white/40"}`}
+						title={
+							info.engine === "librqbit"
+								? "libtorrent indisponível — a usar o motor de reserva (mais lento). brew install libtorrent-rasterbar"
+								: "Motor de torrents"
+						}
+						data-testid="engine"
+					>
+						{info.engine === "librqbit" ? "⚠ motor de reserva" : "libtorrent"}
+					</span>
+				)}
 				{hasReserve && (
 					<Button
 						size="sm"
