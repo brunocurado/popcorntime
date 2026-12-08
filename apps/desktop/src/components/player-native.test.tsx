@@ -63,9 +63,20 @@ function mockNative() {
 			return null;
 		}
 		if (cmd === "subtitles_list") {
-			return [{ id: "1", lang: "por", label: "Português (PT)", url: "https://subs/1" }];
+			return [
+				{ id: "1", lang: "por", label: "Português (PT)", url: "https://subs/1" },
+				{ id: "2", lang: "por", label: "Português (PT) 2", url: "https://subs/2" },
+			];
 		}
-		if (cmd === "subtitle_vtt") return vttText;
+		if (cmd === "subtitle_vtt") {
+			if ((args as { url: string }).url === "https://subs/2") {
+				// the second subtitle takes a while to download
+				return new Promise(r =>
+					setTimeout(() => r("WEBVTT\n\n1\n00:31:00.000 --> 00:31:02.000\nOutra.\n"), 300)
+				);
+			}
+			return vttText;
+		}
 		if (cmd === "subtitle_sync") return fit;
 		return null;
 	});
@@ -173,9 +184,49 @@ describe("Player with the native mpv video", () => {
 		await tick(50);
 		await tick(700);
 		expect(calls.some(c => c.cmd === "subtitle_sync")).toBe(true);
-		// still at 30:06: the line (30:09) isn't up yet
+		// still at 30:06: the line (30:09) isn't up yet — nothing was moved,
+		// it waits for more speech instead
 		expect(screen.queryByTestId("native-cue")).toBeNull();
-		expect(screen.queryByTestId("sync-note")).toBeNull();
+		expect(screen.getByTestId("sync-note")).toHaveTextContent("a sincronizar legendas…");
 		r.unmount();
 	});
+
+	it("analyses the subtitle you switched to, not the one still on screen", async () => {
+		mockNative();
+		fit = { offset: -0.1, confidence: 4.5, shift: null };
+		const r = render(<Player request={REQ} onClose={() => {}} />);
+		await tick(50);
+		await tick(700);
+		expect(screen.getByTestId("sync-note")).toHaveTextContent("legendas já estavam certas");
+		const select = screen.getByLabelText("Subtitles") as HTMLSelectElement;
+		await act(async () => {
+			select.value = "2";
+			select.dispatchEvent(new Event("change", { bubbles: true }));
+		});
+		await tick(100);
+		// the new text isn't here yet: nothing analysed with the old one
+		expect(calls.filter(c => c.cmd === "subtitle_sync")).toHaveLength(1);
+		await tick(500);
+		const syncs = calls.filter(c => c.cmd === "subtitle_sync");
+		expect(syncs).toHaveLength(2);
+		expect(syncs[1]?.args.cues).toEqual([{ start: 1860, end: 1862 }]);
+		r.unmount();
+	});
+
+	it("adds the next 5 minutes when the first window isn't conclusive", async () => {
+		mockNative();
+		fit = { offset: -9.8, confidence: 2.4, shift: null };
+		const r = render(<Player request={REQ} onClose={() => {}} />);
+		await tick(50);
+		await tick(700);
+		expect(screen.getByTestId("sync-note")).toHaveTextContent("a sincronizar legendas…");
+		// playback reaches the end of the first window
+		mpv.time_pos = 1806 + 300;
+		fit = { offset: -2.8, confidence: 3.7, shift: -2.8 };
+		await tick(5600);
+		const syncs = calls.filter(c => c.cmd === "subtitle_sync");
+		expect(syncs.map(c => c.args.starts)).toEqual([[1806], [1806, 2106]]);
+		expect(screen.getByTestId("sync-note")).toHaveTextContent("legendas sincronizadas -2.8s");
+		r.unmount();
+	}, 10000);
 });

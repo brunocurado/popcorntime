@@ -234,7 +234,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         path = os.path.join(SAVE, name)
         pos = start
-        f = None
+        fd = None
         try:
             while pos <= end:
                 piece = (foff + pos) // plen
@@ -242,14 +242,17 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 piece_end = (piece + 1) * plen - foff  # first byte after this piece, file-relative
                 stop = min(end + 1, piece_end, pos + CHUNK)
-                if f is None:
+                if fd is None:
                     for _ in range(100):  # created on the first write
                         if os.path.exists(path):
                             break
                         time.sleep(0.05)
-                    f = open(path, "rb")
-                f.seek(pos)
-                data = f.read(stop - pos)
+                    fd = os.open(path, os.O_RDONLY)
+                # exactly these bytes, never more: a buffered file object read
+                # a few KB past the piece end (not downloaded yet: zeros) and
+                # served those zeros again later — corrupt video (freezes)
+                # and corrupt audio while the torrent was still coming in
+                data = os.pread(fd, stop - pos, pos)
                 if not data:
                     time.sleep(0.05)
                     continue
@@ -258,8 +261,8 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
         finally:
-            if f:
-                f.close()
+            if fd is not None:
+                os.close(fd)
 
 
 def orphan_watch():

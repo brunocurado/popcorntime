@@ -53,6 +53,10 @@ export interface NextUp {
 	start: () => void;
 }
 
+/** subtitle sync: seconds of audio per window, windows at most, confidence floor (matches subsync.rs) */
+const SYNC_WINDOW_S = 300;
+const SYNC_MAX_WINDOWS = 3;
+const SYNC_CONFIDENCE = 3;
 const OFFSET_STEP = 0.5;
 const HIDE_CONTROLS_MS = 3000;
 const SAVE_EVERY_MS = 5000;
@@ -180,6 +184,8 @@ export function Player({
 	// ±0.5 s buttons add on top of it
 	const [autoOffset, setAutoOffset] = useState(0);
 	const [syncNote, setSyncNote] = useState<string | null>(null);
+	// which subtitle the text in `vtt` belongs to (subId, or file:<name>)
+	const [vttOwner, setVttOwner] = useState("");
 	const [subError, setSubError] = useState<string | null>(null);
 	const [fullscreen, setFullscreen] = useState(false);
 	const [idle, setIdle] = useState(false);
@@ -499,7 +505,10 @@ export function Player({
 						.then(p => {
 							if (cancelled || !p) return;
 							setTranslation(p);
-							if (p.done > 0) setVtt(p.vtt);
+							if (p.done > 0) {
+								setVtt(p.vtt);
+								setVttOwner(TRANSLATED_ID);
+							}
 							if (p.error) {
 								if (p.done === 0) fallBackToEnglish(p.error);
 								return;
@@ -537,7 +546,10 @@ export function Player({
 		setSubError(null);
 		subtitleVtt(track.url)
 			.then(text => {
-				if (!cancelled) setVtt(text);
+				if (!cancelled) {
+					setVtt(text);
+					setVttOwner(subId);
+				}
 			})
 			.catch(() => {
 				if (!cancelled) setSubError("Could not load that subtitle");
@@ -557,21 +569,25 @@ export function Player({
 	// line the subtitle up with the file's own speech: subtitles are timed
 	// for one release, and another release of the same episode (WEB vs
 	// BluRay) runs seconds apart. Native files only (the remux URL is HLS).
-	// First 5 minutes from where playback starts; if that isn't conclusive
-	// (an intro without dialogue), again with 10 more minutes once played.
+	// 5 minutes from where playback starts; when that isn't conclusive (an
+	// intro, credits) a 2nd and 3rd window join in as the film plays.
 	const syncUrl = native && info && !info.remuxed ? info.url : null;
-	const hasVtt = vtt !== null;
+	// only once the text on screen is the chosen subtitle's own: a switch
+	// used to analyse the previous subtitle while the new one downloaded
+	const syncKey =
+		vtt && vttOwner && (vttOwner === subId || vttOwner.startsWith("file:")) ? vttOwner : null;
 	const vttRef = useRef(vtt);
 	vttRef.current = vtt;
 	useEffect(() => {
-		if (!syncUrl || !hasVtt || !subId) return;
+		if (!syncUrl || !syncKey) return;
 		let cancelled = false;
 		let timer: ReturnType<typeof setInterval> | null = null;
 		const from = Math.max(0, Math.floor(startAt));
-		const run = (starts: number[], last: boolean) => {
+		const run = (windows: number) => {
 			const text = vttRef.current;
 			if (!text) return;
-			if (!last) setSyncNote("a sincronizar legendas…");
+			setSyncNote("a sincronizar legendas…");
+			const starts = Array.from({ length: windows }, (_, i) => from + SYNC_WINDOW_S * i);
 			subtitleSync(syncUrl, text, starts)
 				.then(fit => {
 					if (cancelled) return;
@@ -580,31 +596,33 @@ export function Player({
 						setSyncNote(
 							`legendas sincronizadas ${fit.shift > 0 ? "+" : ""}${fit.shift.toFixed(1)}s`
 						);
-					} else if (Math.abs(fit.offset) < 0.3 || last) {
-						setSyncNote(null); // already in sync, or no clear answer: leave it
+					} else if (fit.confidence >= SYNC_CONFIDENCE) {
+						setSyncNote("legendas já estavam certas");
+					} else if (windows >= SYNC_MAX_WINDOWS) {
+						setSyncNote("não consegui confirmar a sincronização — usa ±0.5s");
 					} else {
-						// not conclusive yet: retry with more speech once it's been played
+						// not clear yet: add the next 5 minutes once playback gets there
+						setSyncNote("a sincronizar legendas…");
 						timer = setInterval(() => {
 							const t = videoRef.current?.currentTime ?? 0;
-							if (t >= from + 900) {
+							if (t >= from + SYNC_WINDOW_S * windows) {
 								if (timer) clearInterval(timer);
 								timer = null;
-								run([from, from + 600], true);
+								run(windows + 1);
 							}
 						}, 5000);
-						setSyncNote(null);
 					}
 				})
 				.catch(() => {
 					if (!cancelled) setSyncNote(null);
 				});
 		};
-		run([from], false);
+		run(1);
 		return () => {
 			cancelled = true;
 			if (timer) clearInterval(timer);
 		};
-	}, [syncUrl, hasVtt, subId, startAt]);
+	}, [syncUrl, syncKey, startAt]);
 
 	// (re)build cues whenever the text or the sync offset changes; remuxed
 	// streams start at time_offset, so cues shift back by it
@@ -688,6 +706,7 @@ export function Player({
 		void file.text().then(text => {
 			setSubId("");
 			setVtt(srtToVtt(text));
+			setVttOwner(`file:${file.name}`);
 		});
 	}, []);
 

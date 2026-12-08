@@ -141,11 +141,11 @@ pub fn best_fit(curves: &[Vec<f64>]) -> Option<Fit> {
 }
 
 /// Mono 8 kHz speech band of `url` from `start` for `secs` seconds (blocks
-/// until the torrent has delivered that stretch).
-pub async fn read_audio(url: &str, start: f64, secs: f64) -> Result<Vec<i16>> {
+/// until the torrent has delivered that stretch), with ffmpeg's complaints.
+pub async fn read_audio(url: &str, start: f64, secs: f64) -> Result<(Vec<i16>, String)> {
   let ffmpeg = crate::remux::find_tool("ffmpeg").context("ffmpeg not found")?;
   let run = tokio::process::Command::new(ffmpeg)
-    .args(["-v", "error", "-nostdin", "-ss"])
+    .args(["-v", "warning", "-nostdin", "-ss"])
     .arg(format!("{:.3}", start.max(0.0)))
     .arg("-i")
     .arg(url)
@@ -158,18 +158,43 @@ pub async fn read_audio(url: &str, start: f64, secs: f64) -> Result<Vec<i16>> {
   let out = tokio::time::timeout(Duration::from_secs(600), run)
     .await
     .context("audio read timed out")??;
+  let errors = String::from_utf8_lossy(&out.stderr).trim().to_string();
   if !out.status.success() && out.stdout.is_empty() {
-    bail!("ffmpeg: {}", String::from_utf8_lossy(&out.stderr).trim());
+    bail!("ffmpeg: {errors}");
   }
   let (pairs, _) = out.stdout.as_chunks::<2>();
-  Ok(pairs.iter().map(|&b| i16::from_le_bytes(b)).collect())
+  Ok((
+    pairs.iter().map(|&b| i16::from_le_bytes(b)).collect(),
+    errors,
+  ))
+}
+
+/// A window to trust: complete (clean reads give 99.99%; the damaged one
+/// measured lost 5%), or short only because the film ends there
+/// (a clean read). Damaged reads lose seconds mid-way and shift everything
+/// after the gap.
+pub fn usable_window(samples: usize, secs: f64, ffmpeg_errors: &str) -> bool {
+  let expected = secs * RATE as f64;
+  samples as f64 >= 0.99 * expected
+    || (ffmpeg_errors.is_empty() && samples as f64 >= 60.0 * RATE as f64)
 }
 
 /// Fit `cues` to the speech of `url`, one WINDOW_S window per start.
 pub async fn sync(url: &str, cues: &[Span], starts: &[f64]) -> Result<Fit> {
   let mut curves = Vec::new();
   for &s in starts {
-    let audio = read_audio(url, s, WINDOW_S).await?;
+    let (audio, errors) = read_audio(url, s, WINDOW_S).await?;
+    if !errors.is_empty() {
+      tracing::warn!(start = s, "subtitle sync: ffmpeg complained: {errors}");
+    }
+    if !usable_window(audio.len(), WINDOW_S, &errors) {
+      tracing::warn!(
+        start = s,
+        samples = audio.len(),
+        "subtitle sync: damaged window skipped"
+      );
+      continue;
+    }
     let feature = speech_feature(&audio);
     // at least a minute of audio to say anything
     if feature.len() < (60.0 / FRAME_S) as usize {
@@ -286,6 +311,22 @@ mod tests {
     let late = shifted(&speech, 600.0 + 3.0);
     let fit = best_fit(&[fit_curve(&speech_feature(&audio), &late, 600.0)]).unwrap();
     assert!((fit.offset + 3.0).abs() < 0.05, "{fit:?}");
+  }
+
+  #[test]
+  fn skips_a_window_that_lost_audio_to_bad_data() {
+    let full = (WINDOW_S * RATE as f64) as usize;
+    assert!(usable_window(full, WINDOW_S, ""));
+    // 15 s lost to corrupt data mid-way: the timeline after the gap is off
+    let short = full - 15 * RATE as usize;
+    assert!(!usable_window(
+      short,
+      WINDOW_S,
+      "0x00 at pos 17811046 invalid as first byte"
+    ));
+    // short but clean: the film just ends there
+    assert!(usable_window(short, WINDOW_S, ""));
+    assert!(!usable_window(30 * RATE as usize, WINDOW_S, ""));
   }
 
   #[test]

@@ -187,6 +187,15 @@ mod tests {
   use super::*;
 
   #[test]
+  fn helper_serves_exact_byte_ranges() {
+    // a buffered file object read past the piece end (not downloaded yet:
+    // zeros) and served those zeros later — corrupt video and audio while
+    // downloading. Reads must be exact, positioned and unbuffered.
+    assert!(SCRIPT.contains("os.pread(fd, stop - pos, pos)"));
+    assert!(!SCRIPT.contains("f.read("));
+  }
+
+  #[test]
   fn reads_the_ready_line() {
     assert_eq!(parse_ready("READY 51234\n"), Some(51234));
     assert_eq!(parse_ready("Traceback (most recent call last):"), None);
