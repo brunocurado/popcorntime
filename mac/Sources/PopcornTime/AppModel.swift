@@ -231,6 +231,7 @@ final class SeriesModel {
 final class AppModel {
     let engine: EngineClient
     let library: LibraryStore
+    let cache: CacheStore
     let movies: MoviesModel
     let series: SeriesModel
 
@@ -243,6 +244,10 @@ final class AppModel {
     var resolving: String?
     /// episode lists of shows opened this session (to roll on to the next one)
     var shows: [String: SeriesDetail] = [:]
+    /// the next episode, being fetched while the current one plays
+    var ahead: AheadTitle?
+    /// self-test only: sources for a title, instead of searching the internet
+    var fixedSources: [String: [PlaySource]] = [:]
     private var noticeTask: Task<Void, Never>?
 
     init() {
@@ -250,8 +255,12 @@ final class AppModel {
         if AppPaths.sandbox != nil { env["PT_NO_KEYCHAIN"] = "1" } // tests: no Keychain prompt
         engine = EngineClient(paths: .init(binary: AppPaths.engineBinary, cache: AppPaths.cache, logs: AppPaths.logs, environment: env))
         library = LibraryStore(url: AppPaths.library, importLegacy: AppPaths.sandbox == nil || ProcessInfo.processInfo.environment["PT_IMPORT_LEGACY"] != nil)
+        cache = CacheStore(url: AppPaths.support.appendingPathComponent("cache.json"), engine: engine, library: library)
         movies = MoviesModel(engine: engine)
         series = SeriesModel(engine: engine)
+        cache.inUse = { [weak self] in
+            Set([self?.player?.info?.key, self?.ahead?.id].compactMap { $0 }.filter { !$0.isEmpty })
+        }
         if library.imported > 0 {
             say("Trouxe a tua biblioteca da app antiga: \(library.imported) títulos.", seconds: 8)
         }
@@ -269,7 +278,14 @@ final class AppModel {
     func shutdown() {
         player?.close()
         library.flush()
-        engine.stopNow()
+        cache.flush()
+        engine.stopNow() // the engine drops the torrent on its way out; the files stay
+    }
+
+    /// The source already on this Mac for a title: it plays at once, with no
+    /// search (and with no internet, when the film is all there).
+    private func keptSource(_ key: String) -> PlaySource? {
+        cache.best(for: key).map { PlaySource(magnet: $0.magnet, hint: $0.hint, label: $0.label.isEmpty ? "guardado no Mac" : $0.label) }
     }
 
     // MARK: finding what to play
@@ -287,6 +303,9 @@ final class AppModel {
 
     /// The best torrent for a film right now, plus two reserves.
     func request(movie: YtsMovie, ranked: [Candidate]? = nil, extras: [ExtraTorrent]? = nil) async throws -> PlayRequest {
+        if let kept = keptSource(LibraryState.movieKey(movie.imdbCode)) {
+            return request(movie: movie, sources: [kept])
+        }
         let list: [Candidate]
         if let ranked {
             list = ranked
@@ -312,6 +331,11 @@ final class AppModel {
 
     /// The best torrent for an episode right now, plus two reserves.
     func request(show: SeriesSummary, episode ep: Episode) async throws -> PlayRequest {
+        let key = LibraryState.episodeKey(show.id, ep.season, ep.episode)
+        if let fixed = fixedSources[key] { return request(show: show, episode: ep, sources: fixed) }
+        if let kept = keptSource(key) {
+            return request(show: show, episode: ep, sources: [kept])
+        }
         let ref = EpisodeRef(season: ep.season, episode: ep.episode)
         let found = try await engine.episodeSources(imdb: show.id, show: show.name, season: ep.season, episode: ep.episode)
         // published seed counts can be days old: ask the trackers (~1 s)

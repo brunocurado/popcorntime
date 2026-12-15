@@ -1,8 +1,12 @@
 //! In-app torrent streaming (libtorrent, librqbit as fallback) plus subtitles.
 //!
-//! One movie at a time: `play` drops whatever was streaming before (files
-//! included), so the cache never holds more than the current film. The cache
-//! dir is wiped on start and on `stop`.
+//! One film plays at a time: `play` drops whatever was streaming before.
+//! With libtorrent the files stay on disk when asked (`stop(true)`), each
+//! torrent in its own folder under the kept dir, and are found again the
+//! next time the same torrent is played; the caller decides what to delete
+//! (`kept`, `forget`). The next episode may be fetched ahead (`prefetch`)
+//! while the current one plays. The scratch dir (remux segments, the
+//! librqbit fallback's files) is wiped on start and on `stop`.
 //!
 //! Containers the WebView can't open (mkv, avi…) are remuxed on the fly by
 //! ffmpeg into HLS (fMP4 segments) under `<cache>/hls`, served on a second
@@ -60,6 +64,16 @@ pub struct StreamInfo {
   pub remux_error: Option<String>,
   /// "libtorrent" or "librqbit" (the fallback when libtorrent is missing)
   pub engine: String,
+  /// The torrent's info-hash: names its kept files ("" with librqbit, which keeps none).
+  pub key: String,
+}
+
+/// A torrent being fetched ahead of time (the next episode).
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+pub struct Ahead {
+  pub key: String,
+  pub file_name: String,
+  pub file_size: f64,
 }
 
 /// Which file to stream inside a multi-file torrent (season packs).
@@ -78,6 +92,8 @@ pub struct StreamStatus {
   pub total_bytes: f64,
   pub download_mbps: f64,
   pub peers: u32,
+  /// Only the two ends of the file are wanted yet: the speed says nothing.
+  pub starting: bool,
 }
 
 /// Which torrent library does the downloading.
@@ -106,6 +122,8 @@ pub struct StreamEngine {
   hls_port: u16,
   dir: PathBuf,
   current: Mutex<Option<Current>>,
+  /// info-hash of the torrent fetched ahead (libtorrent only)
+  ahead: Mutex<Option<String>>,
   remux: Mutex<Option<remux::Remux>>,
   /// bumped by every play(): only the newest request may own the stream
   generation: std::sync::atomic::AtomicU64,
@@ -222,15 +240,27 @@ impl StreamEngine {
     Self::start_with(dir, Listen::TcpAndUtp).await
   }
 
+  /// Like `start`, with libtorrent's files under `kept`, a folder that
+  /// outlives the session (nothing in it is deleted unless asked).
+  pub async fn start_keeping(dir: PathBuf, kept: PathBuf) -> Result<Arc<Self>> {
+    Self::start_at(dir, Some(kept), Listen::TcpAndUtp).await
+  }
+
   /// `listen` only applies to the librqbit fallback. `PT_ENGINE=librqbit`
   /// forces the fallback (tests, comparisons).
   pub async fn start_with(dir: PathBuf, listen: Listen) -> Result<Arc<Self>> {
+    Self::start_at(dir, None, listen).await
+  }
+
+  async fn start_at(dir: PathBuf, kept: Option<PathBuf>, listen: Listen) -> Result<Arc<Self>> {
     wipe(&dir).await;
+    // without a kept dir libtorrent's files go with the scratch dir
+    let kept = kept.unwrap_or_else(|| dir.join("lt"));
     let want_rq = std::env::var("PT_ENGINE").as_deref() == Ok("librqbit");
     let lt = if want_rq {
       None
     } else {
-      match lt::LtHelper::spawn(&dir.join("lt")).await {
+      match lt::LtHelper::spawn(&kept).await {
         Ok(h) => Some(h),
         Err(e) => {
           tracing::warn!("libtorrent unavailable, using librqbit: {e:#}");
@@ -249,6 +279,7 @@ impl StreamEngine {
       hls_port,
       dir,
       current: Mutex::new(None),
+      ahead: Mutex::new(None),
       remux: Mutex::new(None),
       generation: std::sync::atomic::AtomicU64::new(0),
       next_id: std::sync::atomic::AtomicUsize::new(1),
@@ -320,15 +351,16 @@ impl StreamEngine {
     }
   }
 
-  /// Drop every torrent except the current one (a switched-away source may
-  /// still be running).
+  /// Drop every torrent except the current one and the one fetched ahead
+  /// (a switched-away source may still be running). Their files stay.
   async fn drop_others(&self, keep_id: Option<usize>, keep_key: Option<&str>) {
     match &self.backend {
       Backend::Lt(h) => {
+        let ahead = self.ahead.lock().await.clone();
         for other in h.list().await.unwrap_or_default() {
-          if Some(other.as_str()) != keep_key {
+          if Some(other.as_str()) != keep_key && Some(&other) != ahead.as_ref() {
             tracing::info!(other, "dropping a leftover torrent");
-            let _ = h.remove(&other).await;
+            let _ = h.remove(&other, true).await;
           }
         }
       }
@@ -348,10 +380,10 @@ impl StreamEngine {
     }
   }
 
-  /// Drop the current torrent and its files. With `only`, a stop for an older
-  /// stream (a closed player, a source we switched away from) drops that one
-  /// and never the stream playing now.
-  pub async fn stop_if(&self, only: Option<u32>) -> Result<()> {
+  /// Drop the current torrent (`keep`: its files stay on disk). With `only`,
+  /// a stop for an older stream (a closed player, a source we switched away
+  /// from) drops that one and never the stream playing now.
+  pub async fn stop_if(&self, only: Option<u32>, keep: bool) -> Result<()> {
     {
       let cur = self.current.lock().await;
       if let (Some(want), Some(c)) = (only, cur.as_ref())
@@ -363,17 +395,21 @@ impl StreamEngine {
         return Ok(());
       }
     }
-    self.stop().await
+    self.stop(keep).await
   }
 
-  /// Drop the current torrent, the remux and every cached file.
-  pub async fn stop(&self) -> Result<()> {
+  /// Drop the current torrent and the remux. With `keep` (libtorrent only)
+  /// the torrent's files stay on disk; the one fetched ahead goes on.
+  pub async fn stop(&self, keep: bool) -> Result<()> {
     if let Some(r) = self.remux.lock().await.take() {
       r.kill().await;
     }
     if let Some(c) = self.current.lock().await.take() {
       match &self.backend {
-        Backend::Lt(h) => h.remove(&c.key).await.context("failed to drop torrent")?,
+        Backend::Lt(h) => h
+          .remove(&c.key, keep)
+          .await
+          .context("failed to drop torrent")?,
         Backend::Rq { session, .. } => session
           .delete(TorrentIdOrHash::Id(c.id), true)
           .await
@@ -395,7 +431,8 @@ impl StreamEngine {
   ) -> Result<StreamInfo> {
     use std::sync::atomic::Ordering;
     let mine = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
-    self.stop().await?;
+    // what was playing stays on disk: the caller decides what to delete
+    self.stop(true).await?;
     let no_file = || match (hint.season, hint.episode) {
       (Some(s), Some(e)) => format!("this torrent has no file for S{s:02}E{e:02}"),
       _ => "this torrent has no video file".to_string(),
@@ -410,20 +447,28 @@ impl StreamEngine {
     let (cur, name, size) = match &self.backend {
       Backend::Lt(h) => {
         let (key, files) = h.add(magnet).await?;
+        {
+          // the torrent fetched ahead is the one asked for: it plays now.
+          // Any other one fetched ahead stops (it would share the line).
+          let mut ahead = self.ahead.lock().await;
+          if let Some(old) = ahead.take().filter(|old| *old != key) {
+            let _ = h.remove(&old, true).await;
+          }
+        }
         let picked = pick_file(&files, hint);
         let Some(idx) = picked else {
-          let _ = h.remove(&key).await;
+          let _ = h.remove(&key, true).await;
           anyhow::bail!(no_file());
         };
         let (name, size) = files[idx].clone();
         if size > CACHE_CAP_BYTES {
-          let _ = h.remove(&key).await;
+          let _ = h.remove(&key, true).await;
           return Err(too_big(size));
         }
         // a newer play() started while this one waited for peers: it owns
         // the stream (otherwise two torrents split the bandwidth)
         if self.generation.load(Ordering::SeqCst) != mine {
-          let _ = h.remove(&key).await;
+          let _ = h.remove(&key, true).await;
           anyhow::bail!("superseded by a newer stream");
         }
         h.select(&key, idx as u32).await?;
@@ -502,7 +547,7 @@ impl StreamEngine {
     };
     // one stream at a time: drop anything else still running
     self.drop_others(Some(cur.id), Some(&cur.key)).await;
-    let (id, idx, url) = (cur.id, cur.idx, cur.url.clone());
+    let (id, idx, url, key) = (cur.id, cur.idx, cur.url.clone(), cur.key.clone());
     *self.current.lock().await = Some(cur);
     let mut info = StreamInfo {
       torrent_id: id as u32,
@@ -514,6 +559,7 @@ impl StreamEngine {
       duration: 0.0,
       remux_error: None,
       engine: self.engine_name().to_string(),
+      key,
       url,
       file_name: basename(&name).to_string(),
       file_size: size as f64,
@@ -563,6 +609,7 @@ impl StreamEngine {
         total_bytes: s.total_bytes,
         download_mbps: s.download_rate / (1024.0 * 1024.0),
         peers: s.peers,
+        starting: s.starting,
       })),
       Backend::Rq { api, .. } => {
         let s = api.api_stats_v1(TorrentIdOrHash::Id(id))?;
@@ -577,8 +624,83 @@ impl StreamEngine {
           total_bytes: s.total_bytes as f64,
           download_mbps: mbps,
           peers,
+          starting: false,
         }))
       }
+    }
+  }
+
+  /// Start downloading another torrent's file while the current one plays
+  /// (the next episode, once this one is complete). Only one at a time; it
+  /// becomes the stream when `play` is called with the same magnet.
+  pub async fn prefetch(&self, magnet: &str, hint: &FileHint) -> Result<Ahead> {
+    let Backend::Lt(h) = &self.backend else {
+      anyhow::bail!("fetching ahead needs libtorrent");
+    };
+    let (key, files) = h.add(magnet).await?;
+    let playing = self.current.lock().await.as_ref().map(|c| c.key.clone());
+    // a season pack already playing: choosing another file in it would take
+    // the picture away from the episode on screen
+    anyhow::ensure!(
+      playing.as_deref() != Some(key.as_str()),
+      "that torrent is the one playing"
+    );
+    let idx = match pick_file(&files, hint) {
+      Some(i) if files[i].1 <= CACHE_CAP_BYTES => i,
+      _ => {
+        let _ = h.remove(&key, true).await;
+        anyhow::bail!("nothing in that torrent to fetch ahead");
+      }
+    };
+    let before = self.ahead.lock().await.replace(key.clone());
+    if let Some(old) = before.filter(|o| *o != key) {
+      let _ = h.remove(&old, true).await;
+    }
+    h.select(&key, idx as u32).await?;
+    Ok(Ahead {
+      key,
+      file_name: basename(&files[idx].0).to_string(),
+      file_size: files[idx].1 as f64,
+    })
+  }
+
+  /// How the torrent fetched ahead is doing (`None`: there is none).
+  pub async fn ahead_status(&self) -> Option<StreamStatus> {
+    let key = self.ahead.lock().await.clone()?;
+    let Backend::Lt(h) = &self.backend else {
+      return None;
+    };
+    let s = h.status(&key).await.ok()??;
+    Some(StreamStatus {
+      state: s.state,
+      progress_bytes: s.progress_bytes,
+      total_bytes: s.total_bytes,
+      download_mbps: s.download_rate / (1024.0 * 1024.0),
+      peers: s.peers,
+      starting: s.starting,
+    })
+  }
+
+  /// Stop fetching ahead (its files stay on disk).
+  pub async fn drop_ahead(&self) {
+    if let (Some(key), Backend::Lt(h)) = (self.ahead.lock().await.take(), &self.backend) {
+      let _ = h.remove(&key, true).await;
+    }
+  }
+
+  /// What libtorrent has on disk, torrent by torrent (nothing with librqbit).
+  pub async fn kept(&self) -> Result<Vec<lt::Kept>> {
+    match &self.backend {
+      Backend::Lt(h) => h.kept().await,
+      Backend::Rq { .. } => Ok(Vec::new()),
+    }
+  }
+
+  /// Delete kept files (`None`: all). Torrents in use are left alone.
+  pub async fn forget(&self, ids: Option<&[String]>) -> Result<()> {
+    match &self.backend {
+      Backend::Lt(h) => h.forget(ids).await,
+      Backend::Rq { .. } => Ok(()),
     }
   }
 

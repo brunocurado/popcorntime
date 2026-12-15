@@ -96,6 +96,11 @@ final class PlayerModel {
     @ObservationIgnored private var searches = 0
     @ObservationIgnored private var lastSearch = Date.distantPast
     @ObservationIgnored private var statusBusy = false
+    /// the title whose next episode was already asked for ahead of time
+    @ObservationIgnored private var aheadAsked = ""
+    /// the torrent the subtitle shift in use was measured on ("" = not measured)
+    @ObservationIgnored private var syncedFor = ""
+    @ObservationIgnored private var began = Date()
     @ObservationIgnored private var streamTask: Task<Void, Never>?
     @ObservationIgnored private var subsTask: Task<Void, Never>?
     @ObservationIgnored private var fetchTask: Task<Void, Never>?
@@ -156,7 +161,8 @@ final class PlayerModel {
     var subtitlesReady: Bool {
         guard let subs else { return false }
         if subs.isEmpty || subId.isEmpty { return true }
-        if subId == Self.translatedId { return translationLead }
+        // a translation kept from last time is all there already
+        if subId == Self.translatedId { return translationLead || (translation == nil && subText != nil) }
         return subText != nil || subError != nil
     }
 
@@ -197,20 +203,31 @@ final class PlayerModel {
         time = currentStart
         seekTarget = nil
         watch = StreamWatch()
+        began = Date()
         _ = mpv?.setProperty("pause", to: "yes")
         guard let source = current else {
             error = "Este título não tem nenhuma fonte."
             return
         }
+        AppLog.write("play", ["title": request.key, "source": "\(sourceIdx + 1)/\(sources.count)",
+                              "torrent": AppLog.short(Self.infoHash(source.magnet)), "label": source.label, "at": startAt.rounded()])
         streamTask?.cancel()
         streamTask = Task { [engine = app.engine] in
             do {
                 let i = try await engine.streamPlay(magnet: source.magnet, hint: source.hint, startAt: startAt)
                 guard gen == self.generation, !self.closed else {
-                    await engine.streamStop(torrentId: i.torrentId)
+                    await engine.streamStop(torrentId: i.torrentId, keep: true)
                     return
                 }
                 self.info = i
+                let torrent = i.key ?? ""
+                AppLog.write("stream", ["torrent": AppLog.short(torrent), "file": i.fileName, "mb": (i.fileSize / 1_048_576).rounded(),
+                                        "engine": i.engine, "after_s": Date().timeIntervalSince(self.began)])
+                // whatever was fetched ahead is this stream now, or was stopped by it
+                self.app.ahead = nil
+                self.app.cache.record(self.request, source: source, id: torrent)
+                // the stream before this one is off: see what may be deleted
+                self.app.cache.tidySoon()
                 self.mpv?.load(i.url, start: self.currentStart)
                 self.applyVolume()
                 // subtitles belong to the title, not to the source: a switch keeps them
@@ -219,6 +236,7 @@ final class PlayerModel {
                 guard gen == self.generation, !self.closed else { return }
                 let message = error.localizedDescription
                 if message.contains("superseded") { return }
+                AppLog.write("stream-failed", ["torrent": AppLog.short(Self.infoHash(source.magnet)), "why": message])
                 self.leave("Esta fonte falhou", orFail: Self.friendly(message))
             }
         }
@@ -253,6 +271,7 @@ final class PlayerModel {
     /// subtitle shift belongs to the file it was measured on.
     private func forgetSync() {
         autoOffset = 0
+        syncedFor = ""
         syncNote = nil
         syncTask?.cancel()
         applyDelay()
@@ -285,6 +304,10 @@ final class PlayerModel {
     /// ones now and carry on from the same second. `orFail` is what to say
     /// when nothing can be found and the picture has nothing to show.
     private func leave(_ why: String, orFail failure: String?) {
+        AppLog.write("leave-source", ["why": why, "torrent": AppLog.short(info?.key ?? Self.infoHash(current?.magnet ?? "")),
+                                      "reserve": hasReserve, "after_s": Date().timeIntervalSince(began).rounded(),
+                                      "loaded": fileLoaded, "at": time.rounded(), "ahead_s": cacheSeconds.rounded(),
+                                      "mb": ((status?.progressBytes ?? 0) / 1_048_576).rounded(), "peers": status?.peers ?? -1])
         if hasReserve {
             switchSource(why)
             return
@@ -345,6 +368,29 @@ final class PlayerModel {
             guard gen == self.generation, !self.closed, let s else { return }
             self.status = s
             self.judge(s)
+            self.fetchAhead(s)
+        }
+    }
+
+    /// Once this episode is all on disk, start on the next one: when its turn
+    /// comes it opens at once instead of searching, connecting and buffering.
+    private func fetchAhead(_ s: StreamStatus) {
+        guard s.complete, app.cache.keeps, aheadAsked != request.key, info?.engine == "libtorrent", let n = next else { return }
+        aheadAsked = request.key
+        let nextKey = LibraryState.episodeKey(n.show.id, n.episode.season, n.episode.episode)
+        guard app.ahead?.key != nextKey else { return }
+        Task { [app] in
+            do {
+                let req = try await app.request(show: n.show.summary, episode: n.episode)
+                guard !self.closed, let source = req.sources.first else { return }
+                let a = try await app.engine.streamPrefetch(magnet: source.magnet, hint: source.hint)
+                guard !self.closed else { return }
+                app.ahead = AheadTitle(key: nextKey, id: a.key, request: req)
+                app.cache.record(req, source: source, id: a.key)
+                AppLog.write("fetch-ahead", ["title": nextKey, "torrent": AppLog.short(a.key), "file": a.fileName, "mb": (a.fileSize / 1_048_576).rounded()])
+            } catch {
+                AppLog.write("fetch-ahead-failed", ["title": nextKey, "why": error.localizedDescription])
+            }
         }
     }
 
@@ -352,7 +398,8 @@ final class PlayerModel {
     private func judge(_ s: StreamStatus) {
         guard let info, !findingSource else { return }
         let verdict = watch.feed(now: ProcessInfo.processInfo.systemUptime, progressBytes: s.progressBytes, totalBytes: s.totalBytes,
-                                 ahead: cacheSeconds, fileSize: info.fileSize, duration: duration, episode: request.kind == .episode)
+                                 ahead: cacheSeconds, fileSize: info.fileSize, duration: duration, episode: request.kind == .episode,
+                                 starting: s.starting ?? false, loaded: fileLoaded)
         switch verdict {
         case .slow(let speed, let need):
             // a source chosen by hand is only left when it dies
@@ -440,6 +487,8 @@ final class PlayerModel {
     }
 
     private func fileDidLoad() {
+        AppLog.write("file-open", ["after_s": Date().timeIntervalSince(began), "duration_s": duration.rounded(),
+                                   "mb_in": ((status?.progressBytes ?? 0) / 1_048_576).rounded()])
         applySubtitle()
         if currentStart > 0, switchNote == nil, currentStart < duration - 5 {
             resumedAt = currentStart
@@ -456,6 +505,8 @@ final class PlayerModel {
     private func openGate() {
         guard fileLoaded, !started, subtitlesReady || waitedOut || skipWait else { return }
         started = true
+        AppLog.write("playing", ["after_s": Date().timeIntervalSince(began), "subtitle": subId.isEmpty ? "-" : subId,
+                                 "waited_out": waitedOut, "skipped_wait": skipWait])
         _ = mpv?.setProperty("pause", to: "no")
         wake()
     }
@@ -538,6 +589,13 @@ final class PlayerModel {
     func playNext() {
         guard let n = next, !findingNext else { return }
         cancelCountdown()
+        if let a = app.ahead, a.key == LibraryState.episodeKey(n.show.id, n.episode.season, n.episode.episode) {
+            // fetched ahead while this one played: it is (partly) here already
+            var req = a.request
+            req.startAt = 0
+            replace(req)
+            return
+        }
         findingNext = true
         nextError = nil
         Task {
@@ -589,7 +647,14 @@ final class PlayerModel {
             try? await Task.sleep(for: .seconds(Self.maxWait))
             if !Task.isCancelled, self.subsKey == key { self.waitedOut = true; self.openGate() }
         }
+        // the subtitle chosen last time for this title, kept with the film
+        let restored = restoreSubtitle(key)
         subsTask?.cancel()
+        if ProcessInfo.processInfo.environment["PT_NO_SUBS"] != nil {
+            // self-tests on a swarm of one: no subtitle search on the internet
+            if !restored { subs = []; openGate() }
+            return
+        }
         // asked now, with the stream up: the file's fingerprint goes along and
         // subtitles made for this very release come first
         subsTask = Task { [engine = app.engine, r = request] in
@@ -601,17 +666,64 @@ final class PlayerModel {
             if !hasPt, let english = list.first(where: { $0.lang == "eng" }) {
                 list.insert(SubtitleTrack(id: Self.translatedId, lang: "por", label: "Português (traduzido do inglês)", url: english.url), at: 0)
             }
+            if restored {
+                // the list is for the menu only: what was chosen stays chosen
+                if let mine = self.subs?.first(where: { $0.id == self.subId }), !list.contains(where: { $0.id == mine.id }) {
+                    list.insert(mine, at: 0)
+                }
+                self.subs = list
+                return
+            }
             self.subs = list
-            self.choose(list.first?.id ?? "")
+            self.choose(list.first?.id ?? "", byViewer: false)
         }
     }
 
-    /// Pick a subtitle ("" = none).
-    func choose(_ id: String) {
+    /// Show at once what was chosen last time (no search, no download), with
+    /// the shift measured then when the film is the same file.
+    private func restoreSubtitle(_ key: String) -> Bool {
+        guard app.cache.keeps, let k = SubtitleShelf.load(key) else { return false }
+        if k.id.isEmpty {
+            subs = [] // none was wanted
+            AppLog.write("subtitle-kept", ["title": key, "id": "-"])
+            openGate()
+            return true
+        }
+        guard let vtt = k.vtt, !vtt.isEmpty else { return false }
+        subs = [SubtitleTrack(id: k.id, lang: k.lang, label: k.label, url: k.url)]
+        subId = k.id
+        offset = k.manual
+        let torrent = info?.key ?? ""
+        let sameFile = !torrent.isEmpty && torrent == k.torrent
+        if sameFile {
+            autoOffset = k.auto
+            syncedFor = torrent
+        }
+        setSubtitle(vtt, owner: k.id)
+        AppLog.write("subtitle-kept", ["title": key, "id": k.id, "shift_s": sameFile ? k.auto : 0, "same_file": sameFile, "nudge_s": k.manual])
+        openGate()
+        return true
+    }
+
+    /// Keep what is chosen now (and how it is lined up) for next time.
+    private func rememberSubtitle() {
+        guard app.cache.keeps, subsKey == request.key else { return }
+        // half a translation is not worth keeping
+        if subId == Self.translatedId, let t = translation, !t.finished { return }
+        let track = subs?.first { $0.id == subId }
+        SubtitleShelf.save(KeptSubtitle(id: subId, lang: track?.lang ?? "", label: track?.label ?? (subId == Self.fileId ? "Ficheiro" : ""),
+                                        url: track?.url ?? "", vtt: subId.isEmpty ? nil : subText,
+                                        auto: autoOffset, torrent: syncedFor, manual: offset), for: request.key)
+    }
+
+    /// Pick a subtitle ("" = none). `byViewer`: a choice made in the menu,
+    /// remembered even when it is "none".
+    func choose(_ id: String, byViewer: Bool = true) {
         let wasTranslating = subId == Self.translatedId
         subId = id
         offset = 0
         autoOffset = 0
+        syncedFor = ""
         syncNote = nil
         subError = nil
         translateNote = nil
@@ -622,6 +734,7 @@ final class PlayerModel {
         if wasTranslating { Task { [engine = app.engine] in await engine.translateCancel() } }
         guard !id.isEmpty else {
             setSubtitle(nil, owner: "")
+            if byViewer { rememberSubtitle() }
             openGate()
             return
         }
@@ -635,6 +748,7 @@ final class PlayerModel {
                 let vtt = try await engine.subtitleVtt(url: track.url)
                 guard !Task.isCancelled, self.subId == id else { return }
                 self.setSubtitle(vtt, owner: id)
+                self.rememberSubtitle()
                 self.startSync()
             } catch {
                 guard !Task.isCancelled, self.subId == id else { return }
@@ -667,7 +781,10 @@ final class PlayerModel {
                             return
                         }
                         self.openGate()
-                        if p.finished { return }
+                        if p.finished {
+                            self.rememberSubtitle()
+                            return
+                        }
                     }
                     try? await Task.sleep(for: .seconds(2))
                 }
@@ -689,9 +806,10 @@ final class PlayerModel {
         guard ["srt", "vtt"].contains(url.pathExtension.lowercased()),
               let data = try? Data(contentsOf: url) else { return }
         let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) ?? ""
-        choose("")
+        choose("", byViewer: false)
         subId = Self.fileId
         setSubtitle(Vtt.fromSrt(text), owner: "file:\(url.lastPathComponent)")
+        rememberSubtitle()
         startSync()
         openGate()
     }
@@ -729,12 +847,14 @@ final class PlayerModel {
     func nudge(_ delta: Double) {
         offset = ((offset + delta) * 10).rounded() / 10
         applyDelay()
+        rememberSubtitle()
         wake()
     }
 
     func resetNudge() {
         offset = 0
         applyDelay()
+        rememberSubtitle()
     }
 
     /// Keep the subtitle clear of the control bar while it shows.
@@ -752,6 +872,9 @@ final class PlayerModel {
     private func startSync() {
         syncTask?.cancel()
         guard let info, fileLoaded, let text = subText else { return }
+        let torrent = info.key ?? ""
+        // already measured on this very file (kept from last time)
+        if !torrent.isEmpty, syncedFor == torrent { return }
         let owner = subOwner
         let from = max(0, currentStart.rounded(.down))
         let url = info.url
@@ -761,18 +884,27 @@ final class PlayerModel {
                 self.syncNote = "a sincronizar legendas…"
                 let cues = Vtt.parse(self.subText ?? text)
                 let starts = (0..<windows).map { from + Self.syncWindow * Double($0) }
+                let asked = Date()
                 guard let fit = try? await engine.subtitleSync(url: url, cues: cues, starts: starts) else {
                     if !Task.isCancelled, self.subOwner == owner { self.syncNote = nil }
+                    AppLog.write("subtitle-sync", ["result": "error", "windows": windows, "took_s": Date().timeIntervalSince(asked)])
                     return
                 }
                 guard !Task.isCancelled, self.subOwner == owner else { return }
+                AppLog.write("subtitle-sync", ["result": fit.shift != nil ? "shifted" : (fit.confidence >= Self.syncConfidence ? "already-right" : "unsure"),
+                                               "offset_s": fit.offset, "confidence": fit.confidence, "windows": windows,
+                                               "took_s": Date().timeIntervalSince(asked)])
                 if let shift = fit.shift {
                     self.autoOffset = shift
+                    self.syncedFor = torrent
                     self.applyDelay()
+                    self.rememberSubtitle()
                     self.syncNote = "legendas acertadas \(shift > 0 ? "+" : "")\(String(format: "%.1f", shift).replacingOccurrences(of: ".", with: ",")) s"
                     return
                 }
                 if fit.confidence >= Self.syncConfidence {
+                    self.syncedFor = torrent
+                    self.rememberSubtitle()
                     self.syncNote = "legendas já estavam certas"
                     return
                 }
@@ -856,10 +988,13 @@ final class PlayerModel {
         var d: [String: String] = [:]
         for name in ["sid", "sub-delay", "sub-margin-y", "sub-text", "track-list/count", "video-params/w", "video-params/h",
                      "hwdec-current", "mute", "volume", "estimated-vf-fps", "frame-drop-count", "time-pos",
-                     "display-fps", "estimated-display-fps", "mistimed-frame-count", "vo-delayed-frame-count"] {
+                     "display-fps", "estimated-display-fps", "mistimed-frame-count", "vo-delayed-frame-count",
+                     "pause", "core-idle", "seeking", "paused-for-cache", "demuxer-cache-duration", "demuxer-cache-idle",
+                     "eof-reached", "audio-pts", "playback-time", "cache-buffering-state"] {
             d[name] = mpv?.getProperty(name) ?? "-"
         }
         d["frames-drawn"] = String(mpv?.framesDrawn ?? -1)
+        d["frames-skipped"] = String(mpv?.framesSkipped ?? -1)
         return d
     }
 
@@ -878,10 +1013,13 @@ final class PlayerModel {
         NSWorkspace.shared.openApplication(at: vlc, configuration: cfg)
     }
 
-    /// Stop everything: where you are is saved, the torrent and its cache go.
+    /// Stop everything: where you are is saved and the torrent stops. What it
+    /// downloaded stays on this Mac (within the limit set in Settings).
     func close() {
         guard !closed else { return }
         persist()
+        AppLog.write("close", ["title": request.key, "at": time.rounded(), "of": duration.rounded(),
+                               "mb": ((status?.progressBytes ?? 0) / 1_048_576).rounded(), "complete": status?.complete ?? false])
         closed = true
         generation += 1
         for t in [streamTask, subsTask, fetchTask, translateTask, syncTask, hideTask, loopTask,
@@ -894,9 +1032,12 @@ final class PlayerModel {
         NSCursor.setHiddenUntilMouseMoves(false)
         if fullscreen { toggleFullscreen() }
         try? FileManager.default.removeItem(at: subFile)
-        Task { [engine = app.engine] in
+        app.ahead = nil
+        Task { [engine = app.engine, cache = app.cache] in
             await engine.translateCancel()
-            await engine.streamStop(torrentId: nil)
+            await engine.streamPrefetchStop()
+            await engine.streamStop(torrentId: nil, keep: cache.keeps)
+            await cache.tidy()
         }
     }
 }

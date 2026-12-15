@@ -34,6 +34,8 @@ struct PopcornTimeApp: App {
                     guard ProcessInfo.processInfo.environment["PT_AUTOTEST"] != "ui" else { return }
                     try? await Task.sleep(for: .seconds(2))
                     await appModel.engine.streamWarm()
+                    // what is on disk from other days: seen, too old or over the limit goes now
+                    await appModel.cache.tidy()
                 }
         }
         .windowStyle(.hiddenTitleBar)

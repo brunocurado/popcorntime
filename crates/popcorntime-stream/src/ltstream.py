@@ -4,19 +4,32 @@ Why: on Bruno's line libtorrent over TCP measured a 6.65 MB/s median against
 ~1 MB/s for librqbit, and uTP sank libtorrent itself to ~0.7 MB/s — so TCP only.
 
 Protocol (all on 127.0.0.1, port printed as "READY <port>" on stdout):
-  POST /add     {"magnet"}            -> {"id", "files": [[name, size], ...]}  (waits for metadata)
+  POST /add     {"magnet"}            -> {"id", "files": [[name, size], ...]}  (waits for metadata;
+                                         none to wait for when the torrent was kept)
   POST /select  {"id", "idx"}         -> {"ok": true}   download only that file
   GET  /stream/<id>/<idx>[/<name>]    -> the file, Range-capable; pieces at the read
                                          position get deadlines so they come first
-  GET  /status/<id>                   -> {"progress_bytes", "total_bytes", "download_rate", "peers", "state"}
-  POST /remove  {"id"} | {"all": true} -> {"ok": true}   torrent and files dropped
+  GET  /status/<id>                   -> {"progress_bytes", "total_bytes", "download_rate", "peers", "state",
+                                          "starting"}  (starting: only the two ends are wanted yet)
+  POST /remove  {"id", "keep"} | {"all": true} -> {"ok": true}   torrent dropped; its files too
+                                         unless keep is true
   GET  /list                          -> {"ids": [...]}
-One torrent streams at a time; the Rust side enforces that.
+  GET  /kept                          -> [{"id", "name", "size", "on_disk", "active", "used"}]
+                                         what is on disk, torrent by torrent
+  POST /forget  {"ids": [...]} | {"all": true} -> {"ok": true}   kept files deleted
+                                         (never those of a torrent in use)
+
+Each torrent lives in its own folder, <save>/<id>/, with its metadata beside
+it: a kept one is opened again without asking the swarm for anything, and
+libtorrent finds what is already there by checking the pieces.
+The Rust side decides how many torrents run at once (the one playing, plus
+the next episode once the first is complete).
 """
 
 import json
 import os
 import re
+import shutil
 import socket
 import sys
 import threading
@@ -28,6 +41,8 @@ import libtorrent as lt
 
 SAVE = sys.argv[1]
 os.makedirs(SAVE, exist_ok=True)
+META = ".meta.torrent"  # the torrent's metadata, so a kept one needs no peers to open
+NOTE = ".pt.json"  # which file of it was streamed
 METADATA_TIMEOUT = 240
 PIECE_WAIT = 180  # a reader gives up after this long without the piece
 WINDOW_BYTES = 24 * 1024 * 1024  # read-ahead that gets deadlines
@@ -42,8 +57,9 @@ CHUNK = 256 * 1024
 # crawlers (0-14 KB/s, 6-24 requests pending) while one peer sends 4 MB/s,
 # and libtorrent only asks a block again from someone else when that peer has
 # nothing else to ask for. With nothing else wanted, everyone works on them.
-# Once both ends are in (or BOOT_MAX_S passed) the whole file is wanted. From
-# then on the same crawlers still cost waits of 5-9 s now and then: not solved.
+# Once both ends are in (or BOOT_MAX_S passed) the whole file is wanted, with
+# deadlines on what the player reads next (see request_queue_time below for
+# what makes those deadlines count).
 HEAD_BYTES = 8 * 1024 * 1024  # container header and the first seconds of film
 TAIL_BYTES = 1024 * 1024  # index at the end (mkv cues, mp4 moov)
 BOOT_MAX_S = 30
@@ -69,6 +85,14 @@ ses = lt.session({
     "piece_timeout": 4,
     "request_timeout": 5,
     "strict_end_game_mode": False,
+    # What the player waits for must be asked for NOW. libtorrent only gives a
+    # deadline piece to a peer whose queue of requests is under 2 s long, and
+    # by default keeps every busy peer's queue at 3 s: so no busy peer ever
+    # qualified, and the awaited piece was left to chance among all the
+    # others. Measured on a swarm of one seed at 1.5 MB/s
+    # (tools/auditoria/quem_segura.py, enxame_local.py): longest wait while
+    # reading in order 7.6-13.5 s with 3 s queues, 1.5 s with 1 s queues.
+    "request_queue_time": 1,
     # With only the two ends wanted they are all in for a moment: libtorrent
     # then calls the torrent finished and, by default, hangs up on every seed
     # (measured without this: 42 peers to 4 in 10 s, half a minute to recover)
@@ -85,15 +109,56 @@ def handle(tid):
         return torrents.get(tid)
 
 
+def folder(tid):
+    return os.path.join(SAVE, tid)
+
+
+def note_of(tid):
+    try:
+        with open(os.path.join(folder(tid), NOTE)) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def listing(h):
+    fs = h.torrent_file().files()
+    return [[fs.file_path(i), fs.file_size(i)] for i in range(fs.num_files())]
+
+
 def add(magnet):
     p = lt.parse_magnet_uri(magnet)
-    p.save_path = SAVE
-    p.flags |= lt.torrent_flags.default_dont_download
+    tid = str(p.info_hashes.v1) if hasattr(p, "info_hashes") else str(p.info_hash)
+    h = handle(tid)
+    if h is not None:
+        # already here: the next episode fetched ahead, or the same film again
+        t0 = time.time()
+        while not h.status().has_metadata:
+            if time.time() - t0 > METADATA_TIMEOUT or handle(tid) is None:
+                raise TimeoutError("the peers sent no metadata in 4 minutes — this source looks dead")
+            time.sleep(0.2)
+        return tid, listing(h)
+    p.save_path = folder(tid)
+    os.makedirs(p.save_path, exist_ok=True)
+    had = set()
+    try:
+        p.ti = lt.torrent_info(os.path.join(p.save_path, META))
+        n = p.ti.files().num_files()
+        had = {i for i in note_of(tid).get("all", []) if isinstance(i, int) and 0 <= i < n}
+    except Exception:  # noqa: BLE001 - no metadata kept (or unreadable): ask the swarm
+        pass
+    if had:
+        # every file streamed from it before (a season pack has several) is
+        # wanted from the first moment, so libtorrent checks the pieces
+        # already in them instead of looking in its side ".parts" file;
+        # select() narrows it down to one right after
+        p.file_priorities = [4 if i in had else 0 for i in range(p.ti.files().num_files())]
+    else:
+        p.flags |= lt.torrent_flags.default_dont_download
     # added torrents start paused + auto-managed; ours runs right away and is
     # never queued behind anything
     p.flags &= ~(lt.torrent_flags.auto_managed | lt.torrent_flags.paused)
     h = ses.add_torrent(p)
-    tid = str(h.info_hash()) if hasattr(h, "info_hash") else str(h.info_hashes().v1)
     with lock:
         torrents[tid] = h
     t0 = time.time()
@@ -104,9 +169,14 @@ def add(magnet):
         if handle(tid) is None:
             raise RuntimeError("removed while waiting for metadata")
         time.sleep(0.2)
-    fs = h.torrent_file().files()
-    files = [[fs.file_path(i), fs.file_size(i)] for i in range(fs.num_files())]
-    return tid, files
+    meta = os.path.join(folder(tid), META)
+    if not os.path.exists(meta):
+        try:
+            with open(meta, "wb") as f:
+                f.write(lt.bencode(lt.create_torrent(h.torrent_file()).generate()))
+        except Exception:  # noqa: BLE001 - without it the torrent is simply asked for again
+            pass
+    return tid, listing(h)
 
 
 def select(tid, idx):
@@ -128,6 +198,13 @@ def select(tid, idx):
     tail = range(max(first, last + 1 - -(-TAIL_BYTES // plen)), last + 1)
     ends = set(head) | set(tail)
     h.prioritize_pieces([7 if p in ends else 0 for p in range(ti.num_pieces())])
+    try:
+        fs = ti.files()
+        every = sorted(set(note_of(tid).get("all", [])) | {idx})
+        with open(os.path.join(folder(tid), NOTE), "w") as f:
+            json.dump({"idx": idx, "name": fs.file_path(idx), "size": fs.file_size(idx), "all": every}, f)
+    except OSError:
+        pass
     now = time.time()
     with lock:
         selected[tid] = {"idx": idx, "first": first, "last": last, "ends": ends, "boot": True, "since": now,
@@ -153,12 +230,52 @@ def file_pieces(h, idx):
     return off // plen, (off + max(size, 1) - 1) // plen
 
 
-def remove(tid):
+def remove(tid, keep=False):
     with lock:
         h = torrents.pop(tid, None)
         selected.pop(tid, None)
     if h is not None:
-        ses.remove_torrent(h, lt.session.delete_files)
+        ses.remove_torrent(h)
+    if not keep:
+        if h is not None:
+            time.sleep(0.2)  # libtorrent lets go of the files first
+        shutil.rmtree(folder(tid), ignore_errors=True)
+
+
+def on_disk(path):
+    """Bytes really written (the files are sparse: their size says nothing)."""
+    total = 0
+    for root, _, names in os.walk(path):
+        for n in names:
+            if n in (META, NOTE):
+                continue
+            try:
+                total += os.stat(os.path.join(root, n)).st_blocks * 512
+            except OSError:
+                pass
+    return total
+
+
+def kept():
+    out = []
+    with lock:
+        active = set(torrents)
+    for tid in sorted(os.listdir(SAVE)):
+        d = folder(tid)
+        if not os.path.isdir(d) or not re.fullmatch(r"[0-9a-f]{40}", tid):
+            continue
+        n = note_of(tid)
+        out.append({"id": tid, "name": os.path.basename(n.get("name") or ""), "size": n.get("size") or 0,
+                    "on_disk": on_disk(d), "active": tid in active, "used": os.path.getmtime(d)})
+    return out
+
+
+def forget(ids):
+    with lock:
+        active = set(torrents)
+    for tid in ids:
+        if re.fullmatch(r"[0-9a-f]{40}", tid) and tid not in active:
+            shutil.rmtree(folder(tid), ignore_errors=True)
 
 
 def status(tid):
@@ -173,6 +290,7 @@ def status(tid):
         fs = h.torrent_file().files()
         done, total = h.file_progress()[st["idx"]], fs.file_size(st["idx"])
         out["progress_bytes"], out["total_bytes"] = done, total
+        out["starting"] = bool(st["boot"])
         now = time.time()
         if done > st["bytes"]:
             st["bytes"], st["moved"] = done, now
@@ -257,7 +375,10 @@ class Handler(BaseHTTPRequestHandler):
             elif self.path == "/remove":
                 ids = list(torrents) if b.get("all") else [b["id"]]
                 for t in ids:
-                    remove(t)
+                    remove(t, keep=bool(b.get("keep")))
+                self.send_json(200, {"ok": True})
+            elif self.path == "/forget":
+                forget([k["id"] for k in kept()] if b.get("all") else b.get("ids", []))
                 self.send_json(200, {"ok": True})
             else:
                 self.send_json(404, {"error": "not found"})
@@ -271,6 +392,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/list":
             with lock:
                 return self.send_json(200, {"ids": list(torrents)})
+        if self.path == "/kept":
+            return self.send_json(200, kept())
         m = re.match(r"^/status/([0-9a-f]+)$", self.path)
         if m:
             s = status(m.group(1))
@@ -315,7 +438,7 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         if head:
             return
-        path = os.path.join(SAVE, name)
+        path = os.path.join(folder(tid), name)
         pos = start
         fd = None
 

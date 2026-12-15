@@ -6,7 +6,8 @@
 //!
 //! prints `READY <port> <token>` and then answers `POST /rpc/<command>` on
 //! 127.0.0.1 (JSON in, JSON out, header `x-pt-token`). It leaves with the app:
-//! when its parent goes away it drops the torrent and wipes the stream cache.
+//! when its parent goes away it drops the torrent. What was downloaded stays
+//! under `<cache>/kept` until the app asks for it to be deleted.
 
 use anyhow::{Context, Result};
 use axum::{
@@ -41,6 +42,7 @@ const HASH_WAIT: Duration = Duration::from_secs(8);
 struct App {
   token: String,
   dir: PathBuf,
+  kept: PathBuf,
   tools_dir: PathBuf,
   engine: OnceCell<Arc<StreamEngine>>,
   trailer_port: OnceCell<u16>,
@@ -53,7 +55,7 @@ impl App {
   async fn engine(&self) -> Result<Arc<StreamEngine>> {
     self
       .engine
-      .get_or_try_init(|| StreamEngine::start(self.dir.clone()))
+      .get_or_try_init(|| StreamEngine::start_keeping(self.dir.clone(), self.kept.clone()))
       .await
       .cloned()
   }
@@ -117,6 +119,20 @@ struct PlayArgs {
 #[derive(Deserialize)]
 struct StopArgs {
   torrent_id: Option<u32>,
+  /// leave the files on disk for next time
+  #[serde(default)]
+  keep: bool,
+}
+
+#[derive(Deserialize)]
+struct AheadArgs {
+  magnet: String,
+  hint: Option<FileHint>,
+}
+
+#[derive(Deserialize)]
+struct ForgetArgs {
+  ids: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -309,8 +325,41 @@ async fn dispatch(app: &App, cmd: &str, a: Value) -> Result<Value> {
     "stream_stop" => {
       let a: StopArgs = arg(a)?;
       if let Some(engine) = app.engine.get() {
-        engine.stop_if(a.torrent_id).await?;
+        engine.stop_if(a.torrent_id, a.keep).await?;
       }
+      Ok(Value::Null)
+    }
+    "stream_prefetch" => {
+      let a: AheadArgs = arg(a)?;
+      anyhow::ensure!(a.magnet.starts_with("magnet:?"), "not a magnet link");
+      out(
+        app
+          .engine()
+          .await?
+          .prefetch(&a.magnet, &a.hint.unwrap_or_default())
+          .await?,
+      )
+    }
+    "stream_prefetch_status" => match app.engine.get() {
+      Some(engine) => out(engine.ahead_status().await),
+      None => Ok(Value::Null),
+    },
+    "stream_prefetch_stop" => {
+      if let Some(engine) = app.engine.get() {
+        engine.drop_ahead().await;
+      }
+      Ok(Value::Null)
+    }
+
+    // ---- what stays on disk between sessions
+    "cache_list" => out(app.engine().await?.kept().await?),
+    "cache_remove" => {
+      let a: ForgetArgs = arg(a)?;
+      app.engine().await?.forget(Some(&a.ids)).await?;
+      Ok(Value::Null)
+    }
+    "cache_clear" => {
+      app.engine().await?.forget(None).await?;
       Ok(Value::Null)
     }
     "stream_status" => match app.engine.get() {
@@ -399,7 +448,7 @@ async fn dispatch(app: &App, cmd: &str, a: Value) -> Result<Value> {
 fn quiet(cmd: &str) -> bool {
   matches!(
     cmd,
-    "stream_status" | "subtitle_translate_progress" | "ping"
+    "stream_status" | "stream_prefetch_status" | "subtitle_translate_progress" | "ping"
   )
 }
 
@@ -501,7 +550,12 @@ fn init_logs(dir: Option<&PathBuf>) -> Option<tracing_appender::non_blocking::Wo
 
 async fn shutdown(app: &App) {
   if let Some(engine) = app.engine.get() {
-    let _ = tokio::time::timeout(Duration::from_secs(5), engine.stop()).await;
+    // the files stay: the app decides what to delete, the next time it runs
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+      engine.drop_ahead().await;
+      engine.stop(true).await
+    })
+    .await;
   }
   let _ = std::fs::remove_dir_all(&app.dir);
 }
@@ -537,6 +591,7 @@ async fn main() -> Result<()> {
   let app = Arc::new(App {
     token: random_token(),
     dir,
+    kept: cache.join("kept"),
     tools_dir: cache.join("bin"),
     engine: OnceCell::new(),
     trailer_port: OnceCell::new(),

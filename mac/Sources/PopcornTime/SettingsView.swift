@@ -3,8 +3,9 @@ import CMpv
 import PopcornCore
 import SwiftUI
 
-/// ⌘, — the few things worth setting: the OpenSubtitles.com account (the
-/// fallback when the free sources have no Portuguese), and where things are.
+/// ⌘, — the few things worth setting: how much disk the kept films may take,
+/// the OpenSubtitles.com account (the fallback when the free sources have no
+/// Portuguese), and where things are.
 struct SettingsView: View {
     @Environment(AppModel.self) private var app
     @Local private var status: OpenSubtitlesStatus?
@@ -14,9 +15,13 @@ struct SettingsView: View {
     @Local private var saving = false
     @Local private var message: String?
     @Local private var engineName: String?
+    @Local private var limit: Double = CacheIndex.defaultLimitGB
+    @Local private var confirmClear = false
+    @Local private var clearing = false
 
     var body: some View {
         Form {
+            cacheSection
             Section {
                 if let s = status, s.configured {
                     LabeledContent("Conta") {
@@ -66,9 +71,68 @@ struct SettingsView: View {
         .frame(width: 520)
         .fixedSize(horizontal: false, vertical: true)
         .task {
+            limit = app.cache.limitGB
+            await app.cache.tidy()
             status = try? await app.engine.openSubtitlesStatus()
             engineName = (try? await app.engine.ping())?.engine
         }
+    }
+
+    /// What stays on the Mac between sessions, and how much room it may take.
+    @ViewBuilder private var cacheSection: some View {
+        let cache = app.cache
+        Section {
+            LabeledContent("No Mac agora") {
+                if cache.kept == nil {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Text(cache.count == 0 ? "nada guardado" : "\(Self.size(cache.usedBytes)) · \(cache.count) \(cache.count == 1 ? "título" : "títulos")")
+                        .monospacedDigit()
+                }
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("Espaço para a cache")
+                    Spacer()
+                    Text(limit == 0 ? "não guardar" : "\(Int(limit)) GB").monospacedDigit().foregroundStyle(.secondary)
+                }
+                Slider(value: $limit, in: 0...50, step: 1) {
+                    EmptyView()
+                } minimumValueLabel: {
+                    Text("0").font(.caption).foregroundStyle(.secondary)
+                } maximumValueLabel: {
+                    Text("50 GB").font(.caption).foregroundStyle(.secondary)
+                } onEditingChanged: { editing in
+                    if !editing { cache.setLimit(limit) }
+                }
+            }
+            Button(clearing ? "A limpar…" : "Limpar cache", role: .destructive) { confirmClear = true }
+                .disabled(clearing || cache.count == 0)
+                .confirmationDialog("Apagar tudo o que está guardado?", isPresented: $confirmClear) {
+                    Button("Apagar \(Self.size(cache.usedBytes))", role: .destructive) {
+                        clearing = true
+                        Task {
+                            await cache.clear()
+                            clearing = false
+                        }
+                    }
+                    Button("Cancelar", role: .cancel) {}
+                } message: {
+                    Text("Saem os filmes e episódios descarregados e as legendas guardadas com eles. O que estiver a tocar agora fica. O teu progresso e os favoritos não são tocados.")
+                }
+        } header: {
+            Text("Cache")
+        } footer: {
+            Text(limit == 0
+                ? "Nada fica guardado: cada filme é apagado quando o fechas, como antes."
+                : "O que estás a ver e o episódio seguinte ficam no Mac: fechas a app, voltas e continuas no mesmo sítio, sem descarregar outra vez. O que já viste sai sozinho; acima do limite sai primeiro o mais antigo, e o que ficar um mês parado também.")
+        }
+    }
+
+    static func size(_ bytes: Double) -> String {
+        let gb = bytes / 1_073_741_824
+        if gb >= 1 { return String(format: "%.1f GB", gb).replacingOccurrences(of: ".", with: ",") }
+        return "\(Int((bytes / 1_048_576).rounded())) MB"
     }
 
     private func save() {

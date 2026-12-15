@@ -232,6 +232,15 @@ public struct StreamInfo: Decodable, Sendable {
     /// the file over HTTP (Range-capable): what mpv, VLC and the sync read
     public var url: String
     public var engine: String
+    /// the torrent's info-hash: names its kept files ("" when the engine keeps none)
+    public var key: String?
+}
+
+/// A torrent being fetched ahead of time (the next episode).
+public struct Ahead: Decodable, Sendable {
+    public var key: String
+    public var fileName: String
+    public var fileSize: Double
 }
 
 public struct StreamStatus: Decodable, Sendable {
@@ -240,6 +249,10 @@ public struct StreamStatus: Decodable, Sendable {
     public var totalBytes: Double
     public var downloadMbps: Double
     public var peers: Int
+    /// only the two ends of the file are wanted yet: the speed says nothing
+    public var starting: Bool?
+
+    public var complete: Bool { totalBytes > 0 && progressBytes >= totalBytes }
 }
 
 public struct SubtitleTrack: Decodable, Hashable, Identifiable, Sendable {

@@ -49,7 +49,7 @@ async fn main() -> anyhow::Result<()> {
         last = s.progress_bytes;
       }
     }
-    engine.stop().await?;
+    engine.stop(false).await?;
     return Ok(());
   }
   // first bytes + a seek near the end, like a player does
@@ -101,7 +101,7 @@ async fn main() -> anyhow::Result<()> {
     tokio::time::sleep(Duration::from_secs(wait.parse().unwrap_or(30))).await;
   }
   println!("STATUS {:?}", engine.status().await?);
-  engine.stop().await?;
+  engine.stop(false).await?;
   let left = std::fs::read_dir(&dir)?.count();
   println!("STOPPED, entries left in cache dir: {left}");
   Ok(())

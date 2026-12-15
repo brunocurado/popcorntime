@@ -34,6 +34,23 @@ pub struct LtStatus {
   pub peers: u32,
   pub progress_bytes: f64,
   pub total_bytes: f64,
+  /// only the two ends of the file are wanted yet
+  #[serde(default)]
+  pub starting: bool,
+}
+
+/// A torrent's files on disk, kept between sessions.
+#[derive(Debug, Clone, Deserialize, serde::Serialize, specta::Type)]
+pub struct Kept {
+  /// info-hash
+  pub id: String,
+  /// the streamed file's name ("" when it was never chosen)
+  pub name: String,
+  pub size: f64,
+  /// bytes really taken on disk
+  pub on_disk: f64,
+  /// a torrent of the running session is using it
+  pub active: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -141,14 +158,40 @@ impl LtHelper {
     Ok(())
   }
 
-  pub async fn remove(&self, id: &str) -> Result<()> {
+  /// Drop the torrent; with `keep` its files stay on disk for next time.
+  pub async fn remove(&self, id: &str, keep: bool) -> Result<()> {
     let _: serde_json::Value = self
       .post(
         "/remove",
-        serde_json::json!({ "id": id }),
+        serde_json::json!({ "id": id, "keep": keep }),
         Duration::from_secs(15),
       )
       .await?;
+    Ok(())
+  }
+
+  /// What is on disk, torrent by torrent.
+  pub async fn kept(&self) -> Result<Vec<Kept>> {
+    Ok(
+      self
+        .http
+        .get(self.url("/kept"))
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?,
+    )
+  }
+
+  /// Delete kept files (`None`: all of them). A torrent in use is left alone.
+  pub async fn forget(&self, ids: Option<&[String]>) -> Result<()> {
+    let body = match ids {
+      Some(ids) => serde_json::json!({ "ids": ids }),
+      None => serde_json::json!({ "all": true }),
+    };
+    let _: serde_json::Value = self.post("/forget", body, Duration::from_secs(30)).await?;
     Ok(())
   }
 
@@ -206,5 +249,12 @@ mod tests {
   fn helper_script_is_embedded() {
     assert!(SCRIPT.contains("enable_outgoing_utp"));
     assert!(SCRIPT.contains("READY"));
+  }
+
+  #[test]
+  fn helper_reads_each_torrent_from_its_own_folder() {
+    // kept torrents live side by side: a stream must never read another's file
+    assert!(SCRIPT.contains("path = os.path.join(folder(tid), name)"));
+    assert!(SCRIPT.contains("p.save_path = folder(tid)"));
   }
 }

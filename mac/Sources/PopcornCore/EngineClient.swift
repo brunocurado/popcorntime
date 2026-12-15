@@ -8,7 +8,8 @@ public struct EngineError: LocalizedError, Sendable {
 
 /// The Rust engine as a helper process: started on first use, spoken to over
 /// 127.0.0.1 (`POST /rpc/<command>`), stopped with the app. It also leaves on
-/// its own when the app disappears, wiping the stream cache.
+/// its own when the app disappears. What it downloaded stays on disk until
+/// the app asks for it to be deleted.
 public actor EngineClient {
     public struct Paths: Sendable {
         public var binary: URL
@@ -153,7 +154,7 @@ public actor EngineClient {
         throw EngineError(message)
     }
 
-    /// Stop the helper (it drops the torrent and wipes its cache on the way out).
+    /// Stop the helper (it drops the torrent on the way out; the files stay).
     public func stop() {
         process?.terminate()
         process = nil
@@ -225,10 +226,41 @@ public extension EngineClient {
         return try await call("stream_play", a)
     }
 
-    func streamStop(torrentId: Int?) async {
-        var a: [String: Any] = [:]
+    /// `keep`: the files stay on disk for next time.
+    func streamStop(torrentId: Int?, keep: Bool) async {
+        var a: [String: Any] = ["keep": keep]
         if let torrentId { a["torrent_id"] = torrentId }
         try? await send("stream_stop", a)
+    }
+
+    /// Start fetching another torrent while the current one plays (the next episode).
+    func streamPrefetch(magnet: String, hint: FileHint?) async throws -> Ahead {
+        var a: [String: Any] = ["magnet": magnet]
+        if let hint { a["hint"] = hint.json }
+        return try await call("stream_prefetch", a)
+    }
+
+    func streamPrefetchStatus() async -> StreamStatus? {
+        (try? await call("stream_prefetch_status", as: StreamStatus?.self)) ?? nil
+    }
+
+    func streamPrefetchStop() async {
+        try? await send("stream_prefetch_stop")
+    }
+
+    /// What is on disk, torrent by torrent.
+    func cacheList() async throws -> [KeptFile] {
+        try await call("cache_list")
+    }
+
+    func cacheRemove(_ ids: [String]) async {
+        if ids.isEmpty { return }
+        try? await send("cache_remove", ["ids": ids])
+    }
+
+    /// Everything kept, except what is in use.
+    func cacheClear() async {
+        try? await send("cache_clear")
     }
 
     func streamStatus() async throws -> StreamStatus? {

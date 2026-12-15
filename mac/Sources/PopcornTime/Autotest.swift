@@ -10,6 +10,13 @@ import SwiftUI
 ///
 ///   PT_AUTOTEST=ui    PT_OPEN=movie|series|none  PT_HOLD=<s>   the catalogue, then a page, held for a capture
 ///   PT_AUTOTEST=play  PT_MAGNET=<magnet> PT_IMDB=<tt…> PT_HOLD=<s>   a real stream through the player
+///
+/// On a swarm of one (tools/auditoria/prova_app.py seeds the torrents on
+/// 127.0.0.1, so no internet is used):
+///   PT_AUTOTEST=cache  PT_MAGNET=…                 leave half-way, come back with the seed gone
+///   PT_AUTOTEST=dead   PT_MAGNET=… PT_MAGNET2=…    the source dries up mid-film: the reserve takes over
+///   PT_AUTOTEST=next   PT_MAGNET=… PT_MAGNET2=…    the next episode is fetched ahead and opens at once
+///   PT_AUTOTEST=settings PT_HOLD=<s>               the Settings window, for a capture
 @MainActor
 enum Autotest {
     static var env: [String: String] { ProcessInfo.processInfo.environment }
@@ -27,6 +34,10 @@ enum Autotest {
             switch scenario {
             case "ui": await ui()
             case "play": await play()
+            case "cache": await cache()
+            case "dead": await dead()
+            case "next": await next()
+            case "settings": await settings()
             default: report["error"] = "unknown scenario \(scenario)"
             }
             finish()
@@ -87,6 +98,193 @@ enum Autotest {
             mark("holding", ["seconds": seconds])
             try? await Task.sleep(for: .seconds(seconds))
         }
+    }
+
+    // MARK: scenarios on a swarm of one
+
+    static func mb(_ bytes: Double?) -> Double { (((bytes ?? 0) / 1_048_576) * 10).rounded() / 10 }
+
+    static func since(_ t: Date) -> Double { (Date().timeIntervalSince(t) * 100).rounded() / 100 }
+
+    /// Ask the script that seeds the torrents to stop seed `which` ("1" or "2").
+    static func askSeedToStop(_ which: String) async {
+        mark("seed-stop-please", ["seed": which])
+        try? await Task.sleep(for: .seconds(2.5))
+    }
+
+    static func subtitleFile() -> URL {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("pt-autotest-\(ProcessInfo.processInfo.processIdentifier).srt")
+        var srt = ""
+        for i in 0..<400 {
+            let s = i * 3
+            srt += "\(i + 1)\n\(stamp(s)) --> \(stamp(s + 2))\nLegenda de teste \(i + 1)\n\n"
+        }
+        try? srt.write(to: file, atomically: true, encoding: .utf8)
+        return file
+    }
+
+    /// Leave a film half-way, come back with nobody seeding: it must open from
+    /// what stayed on disk, at the same second, with the same subtitle.
+    static func cache() async {
+        let app = appModel
+        guard let magnet = env["PT_MAGNET"] else { report["error"] = "PT_MAGNET missing"; return }
+        let key = LibraryState.movieKey("tt0000001")
+        func request(_ source: PlaySource) -> PlayRequest {
+            PlayRequest(key: key, kind: .movie, sources: [source], title: "Teste de cache", imdb: "tt0000001",
+                        startAt: app.library.state.resumePosition(key))
+        }
+        mark("limit", ["gb": app.cache.limitGB, "keeps": app.cache.keeps])
+        var t = Date()
+        app.play(request(PlaySource(magnet: magnet, label: "enxame local")))
+        guard let p = app.player else { report["error"] = "no player"; return }
+        let started = await wait(90) { p.started || p.error != nil }
+        mark("first-visit", ["started": started && p.started, "error": p.error ?? "", "open_s": since(t), "engine": p.info?.engine ?? "",
+                             "torrent": AppLog.short(p.info?.key), "duration": p.duration])
+        guard p.started else { return }
+        let srt = subtitleFile()
+        p.useFile(srt)
+        p.nudge(0.5)
+        p.nudge(0.5)
+        p.seek(to: 70)
+        let there = await wait(60) { p.time >= 73 && !p.buffering }
+        let torrent = p.info?.key ?? ""
+        let total = p.status?.totalBytes ?? 0
+        mark("leaving", ["reached": there, "at": p.time, "mb": mb(p.status?.progressBytes), "of_mb": mb(total), "subtitle": p.subId, "nudge": p.offset])
+        app.closePlayer()
+        let kept = await wait(15) { app.cache.kept?.contains { $0.id == torrent && $0.onDisk > 0 } == true }
+        app.library.flush()
+        mark("closed-first", ["kept": kept, "titles": app.cache.count, "on_disk_mb": mb(app.cache.usedBytes),
+                              "saved_position": app.library.state.resumePosition(key), "player_gone": app.player == nil])
+        await askSeedToStop("1")
+        // back again, through the door every Play button uses
+        let source = app.cache.best(for: key).map { PlaySource(magnet: $0.magnet, hint: $0.hint, label: $0.label) }
+        mark("kept-source", ["found": source != nil])
+        guard let source else { return }
+        t = Date()
+        app.play(request(source))
+        guard let p2 = app.player else { report["error"] = "no player the second time"; return }
+        let again = await wait(45) { p2.started || p2.error != nil }
+        _ = await wait(5) { p2.status != nil }
+        mark("second-visit", ["started": again && p2.started, "error": p2.error ?? "", "open_s": since(t), "resumed_at": p2.time,
+                              "subtitle": p2.subId, "nudge": p2.offset, "subtitle_text": p2.subText != nil,
+                              "peers": p2.status?.peers ?? -1, "mb": mb(p2.status?.progressBytes), "mpv": p2.diagnostics()])
+        let a = p2.time
+        try? await Task.sleep(for: .seconds(4))
+        mark("second-playing", ["advanced": p2.time - a, "buffering": p2.buffering, "frames": p2.mpv?.framesDrawn ?? -1])
+        await shot("cache-de-volta")
+        app.closePlayer()
+        try? await Task.sleep(for: .seconds(2))
+        // a limit of zero keeps nothing; the button clears the subtitles too
+        app.cache.setLimit(0)
+        let emptied = await wait(15) { app.cache.kept?.isEmpty == true }
+        mark("limit-zero", ["emptied": emptied, "titles": app.cache.count])
+        app.cache.setLimit(10)
+        await app.cache.clear()
+        mark("cleared", ["titles": app.cache.count, "subtitle_kept": SubtitleShelf.load(key) != nil])
+        try? FileManager.default.removeItem(at: srt)
+    }
+
+    /// The source dries up while the film plays: the reserve takes over at
+    /// the same second.
+    static func dead() async {
+        let app = appModel
+        guard let a = env["PT_MAGNET"], let b = env["PT_MAGNET2"] else { report["error"] = "PT_MAGNET / PT_MAGNET2 missing"; return }
+        let key = LibraryState.movieKey("tt0000003")
+        app.play(PlayRequest(key: key, kind: .movie, sources: [PlaySource(magnet: a, label: "fonte A"), PlaySource(magnet: b, label: "fonte B")],
+                             title: "Teste de fonte morta", imdb: "tt0000003"))
+        guard let p = app.player else { report["error"] = "no player"; return }
+        let started = await wait(90) { p.started || p.error != nil }
+        mark("started", ["ok": started && p.started, "error": p.error ?? "", "source": p.sourceIdx, "torrent": AppLog.short(p.info?.key)])
+        guard p.started else { return }
+        try? await Task.sleep(for: .seconds(4))
+        let first = p.info?.key ?? ""
+        mark("before", ["at": p.time, "ahead_s": p.cacheSeconds, "mb": mb(p.status?.progressBytes), "peers": p.status?.peers ?? -1])
+        await askSeedToStop("1")
+        let stopped = Date()
+        // the film goes on with what is buffered; the source is left when that runs low
+        var lastAt = p.time
+        let switched = await wait(240) {
+            if p.sourceIdx == 0 { lastAt = max(lastAt, p.time) }
+            return p.sourceIdx == 1 && p.started
+        }
+        mark("switched", ["ok": switched, "after_s": since(stopped), "left_at": lastAt, "resumed_at": p.time,
+                          "torrent_changed": (p.info?.key ?? "") != first, "note": p.switchNote ?? "", "error": p.error ?? ""])
+        guard switched else { return }
+        let from = p.time
+        try? await Task.sleep(for: .seconds(5))
+        mark("playing-on-reserve", ["advanced": p.time - from, "buffering": p.buffering, "peers": p.status?.peers ?? -1])
+        app.closePlayer()
+        try? await Task.sleep(for: .seconds(2))
+    }
+
+    /// With the episode all on disk, the next one is fetched ahead: when asked
+    /// for, it opens at once. Seen episodes leave the disk, the others stay.
+    static func next() async {
+        let app = appModel
+        guard let m1 = env["PT_MAGNET"], let m2 = env["PT_MAGNET2"] else { report["error"] = "PT_MAGNET / PT_MAGNET2 missing"; return }
+        let imdb = "tt0000002"
+        let json = """
+        {"id":"\(imdb)","name":"Enxame Local","poster":"","background":"","description":"","year":"2026","rating":"","runtime":"","genres":[],"trailer":"",
+         "episodes":[{"season":1,"episode":1,"title":"Um","overview":"","thumbnail":"","released":"2020-01-01T00:00:00.000Z"},
+                     {"season":1,"episode":2,"title":"Dois","overview":"","thumbnail":"","released":"2020-01-08T00:00:00.000Z"}]}
+        """
+        guard let show = try? JSONDecoder().decode(SeriesDetail.self, from: Data(json.utf8)) else { report["error"] = "could not build the test show"; return }
+        app.shows[imdb] = show
+        let k1 = LibraryState.episodeKey(imdb, 1, 1), k2 = LibraryState.episodeKey(imdb, 1, 2)
+        app.fixedSources[k1] = [PlaySource(magnet: m1, label: "episódio 1")]
+        app.fixedSources[k2] = [PlaySource(magnet: m2, label: "episódio 2")]
+        guard let first = try? await app.request(show: show.summary, episode: show.episodes[0]) else { report["error"] = "no request"; return }
+        var t = Date()
+        app.play(first)
+        guard let p = app.player else { report["error"] = "no player"; return }
+        let started = await wait(90) { p.started || p.error != nil }
+        mark("episode-1", ["started": started && p.started, "error": p.error ?? "", "open_s": since(t), "next_known": p.next != nil])
+        guard p.started else { return }
+        let complete = await wait(180) { p.status?.complete == true }
+        mark("episode-1-complete", ["ok": complete, "after_s": since(t), "mb": mb(p.status?.progressBytes)])
+        let asked = await wait(30) { app.ahead != nil }
+        mark("fetch-ahead-started", ["ok": asked, "title": app.ahead?.key ?? "", "torrent": AppLog.short(app.ahead?.id)])
+        guard asked else { return }
+        var aheadMb = 0.0
+        let aheadDone = await wait(180) {
+            Task { if let s = await app.engine.streamPrefetchStatus() { aheadMb = mb(s.progressBytes); if s.complete { aheadMb = -aheadMb } } }
+            return aheadMb < 0
+        }
+        mark("episode-2-on-disk", ["complete": aheadDone, "mb": abs(aheadMb), "episode_1_still_playing": !p.paused && p.request.key == k1])
+        await askSeedToStop("2") // nobody to ask: it has to come from the disk
+        t = Date()
+        p.playNext()
+        let second = await wait(45) { p.request.key == k2 && p.started }
+        _ = await wait(5) { p.request.key == k2 && p.status != nil && p.info?.key == app.cache.best(for: k2)?.id }
+        mark("episode-2", ["started": second, "error": p.error ?? p.nextError ?? "", "open_s": since(t), "at": p.time, "peers": p.status?.peers ?? -1,
+                           "mb": mb(p.status?.progressBytes)])
+        let from = p.time
+        try? await Task.sleep(for: .seconds(4))
+        mark("episode-2-playing", ["advanced": p.time - from])
+        await app.cache.tidy()
+        mark("both-kept", ["titles": app.cache.count, "on_disk_mb": mb(app.cache.usedBytes)])
+        // episode 1 seen: it leaves the disk; episode 2 (on screen) stays
+        app.library.setWatched(k1, true)
+        await app.cache.tidy()
+        mark("seen-one-gone", ["titles": app.cache.count, "kept_1": app.cache.best(for: k1) != nil, "kept_2": app.cache.best(for: k2) != nil])
+        app.closePlayer()
+        try? await Task.sleep(for: .seconds(2))
+    }
+
+    static func settings() async {
+        // the same view the Settings window shows, in a window of the test's own
+        // (the real one only opens from the menu)
+        let host = NSHostingController(rootView: SettingsView().environment(appModel))
+        let w = NSWindow(contentViewController: host)
+        w.title = "Definições"
+        w.styleMask = [.titled, .closable]
+        w.isReleasedWhenClosed = false
+        w.orderBack(nil)
+        try? await Task.sleep(for: .seconds(2.5))
+        report["settings_window"] = w.windowNumber
+        mark("settings", ["open": w.isVisible, "height": w.frame.height, "limit_gb": appModel.cache.limitGB, "titles": appModel.cache.count])
+        await hold()
+        w.close()
     }
 
     // MARK: scenarios

@@ -300,9 +300,139 @@ private func entry(_ key: String = "movie:tt1", kind: WatchKind = .movie, imdb: 
         #expect(seconds >= 60)
     }
 
+    @Test func theStartIsNotJudged() {
+        // the engine fetches only the two ends of the file first: a few MB in
+        // 40 s is by design, and says nothing about the source
+        var w = StreamWatch()
+        var bytes = 0.0
+        for t in stride(from: 0.0, through: 40, by: 1) {
+            bytes += 50_000
+            #expect(w.feed(now: t, progressBytes: bytes, totalBytes: 1_073_741_824, ahead: 0, fileSize: 1_073_741_824,
+                           duration: 0, episode: true, starting: true, loaded: false) == nil)
+        }
+        // the start is over and the source is good: still nothing, the grace counts from here
+        let (v, _) = run(&w, from: 41, to: 120, start: bytes, rate: 2_000_000, ahead: 60)
+        #expect(v == nil)
+    }
+
+    @Test func aStartThatStopsMovingIsDead() {
+        var w = StreamWatch()
+        var last: StreamWatch.Verdict?
+        for t in stride(from: 0.0, through: 60, by: 1) {
+            last = w.feed(now: t, progressBytes: 300_000, totalBytes: 1_073_741_824, ahead: 0, fileSize: 1_073_741_824,
+                          duration: 0, episode: true, starting: true, loaded: false)
+            if last != nil { break }
+        }
+        guard case .dead? = last else { Issue.record("expected dead, got \(String(describing: last))"); return }
+    }
+
+    @Test func beforeTheFilmIsOpenSlowWaitsAMinute() {
+        // not open yet: the film's length is a guess, so the verdict waits for openGrace
+        var w = StreamWatch()
+        var bytes = 0.0
+        var at: Double?
+        for t in stride(from: 0.0, through: 120, by: 1) {
+            bytes += 100_000
+            if w.feed(now: t, progressBytes: bytes, totalBytes: 1_073_741_824, ahead: 0, fileSize: 1_073_741_824,
+                      duration: 0, episode: true, starting: false, loaded: false) != nil { at = t; break }
+        }
+        #expect(at != nil && at! >= StreamWatch.openGrace)
+    }
+
     @Test func aFinishedDownloadIsNeverDead() {
         var w = StreamWatch()
         _ = run(&w, from: 0, to: 30, start: 1_073_741_824, rate: 0, ahead: 5)
         #expect(run(&w, from: 31, to: 200, start: 1_073_741_824, rate: 0, ahead: 5).0 == nil)
+    }
+}
+
+// MARK: - what stays on disk
+
+@Suite struct CacheTests {
+    private let gb = 1_073_741_824.0
+    private let day = 86_400_000.0
+    private let now = 1_800_000_000_000.0
+
+    private func entry(_ key: String, _ id: String, daysAgo: Double = 0) -> CacheEntry {
+        CacheEntry(key: key, id: id, magnet: "magnet:?xt=urn:btih:\(id)", used: now - daysAgo * day)
+    }
+
+    private func index(_ entries: [CacheEntry], limit: Double = 10) -> CacheIndex {
+        var i = CacheIndex()
+        i.limitGB = limit
+        for e in entries.reversed() { i.entries.insert(e, at: 0) }
+        return i
+    }
+
+    @Test func keepsTheEpisodeHalfSeenAndTheNextOne() {
+        let kept = [KeptFile(id: "a", onDisk: gb), KeptFile(id: "b", onDisk: gb)]
+        let i = index([entry("ep:tt1:1:1", "a"), entry("ep:tt1:1:2", "b")])
+        #expect(CachePolicy.toDelete(kept: kept, index: i, watched: { _ in false }, protected: [], now: now).isEmpty)
+    }
+
+    @Test func seenEpisodesGoButNotTheOnePlaying() {
+        let kept = [KeptFile(id: "a", onDisk: gb), KeptFile(id: "b", onDisk: gb), KeptFile(id: "c", onDisk: gb)]
+        let i = index([entry("ep:tt1:1:1", "a"), entry("ep:tt1:1:2", "b"), entry("ep:tt1:1:3", "c")])
+        let seen: Set<String> = ["ep:tt1:1:1", "ep:tt1:1:2"]
+        // b is seen but still on screen (the credits): it stays for now
+        #expect(CachePolicy.toDelete(kept: kept, index: i, watched: seen.contains, protected: ["b"], now: now) == ["a"])
+    }
+
+    @Test func aSeasonPackGoesOnlyWhenEveryEpisodeFromItIsSeen() {
+        let kept = [KeptFile(id: "pack", onDisk: 3 * gb)]
+        let i = index([entry("ep:tt1:1:1", "pack"), entry("ep:tt1:1:2", "pack")])
+        #expect(CachePolicy.toDelete(kept: kept, index: i, watched: { $0 == "ep:tt1:1:1" }, protected: [], now: now).isEmpty)
+        #expect(CachePolicy.toDelete(kept: kept, index: i, watched: { _ in true }, protected: [], now: now) == ["pack"])
+    }
+
+    @Test func leftoversTheAppDoesNotKnowGo() {
+        let kept = [KeptFile(id: "old-source", onDisk: gb), KeptFile(id: "a", onDisk: gb)]
+        let i = index([entry("movie:tt9", "a")])
+        #expect(CachePolicy.toDelete(kept: kept, index: i, watched: { _ in false }, protected: [], now: now) == ["old-source"])
+    }
+
+    @Test func untouchedForAMonthGoes() {
+        let kept = [KeptFile(id: "a", onDisk: gb), KeptFile(id: "b", onDisk: gb)]
+        let i = index([entry("movie:tt1", "a", daysAgo: 31), entry("movie:tt2", "b", daysAgo: 29)])
+        #expect(CachePolicy.toDelete(kept: kept, index: i, watched: { _ in false }, protected: [], now: now) == ["a"])
+    }
+
+    @Test func aboveTheLimitTheLeastRecentlyUsedGoFirst() {
+        let kept = [KeptFile(id: "a", onDisk: 4 * gb), KeptFile(id: "b", onDisk: 4 * gb), KeptFile(id: "c", onDisk: 4 * gb)]
+        let i = index([entry("movie:tt1", "a", daysAgo: 3), entry("movie:tt2", "b", daysAgo: 1), entry("movie:tt3", "c", daysAgo: 2)], limit: 10)
+        #expect(CachePolicy.toDelete(kept: kept, index: i, watched: { _ in false }, protected: [], now: now) == ["a"])
+        // the oldest is the one playing: the next oldest pays instead
+        #expect(CachePolicy.toDelete(kept: kept, index: i, watched: { _ in false }, protected: ["a"], now: now) == ["c"])
+    }
+
+    @Test func aLimitOfZeroKeepsNothingButWhatIsInUse() {
+        let kept = [KeptFile(id: "a", onDisk: gb), KeptFile(id: "b", onDisk: gb, active: true)]
+        let i = index([entry("movie:tt1", "a"), entry("movie:tt2", "b")], limit: 0)
+        #expect(CachePolicy.toDelete(kept: kept, index: i, watched: { _ in false }, protected: [], now: now) == ["a"])
+    }
+
+    @Test func remembersTwoSourcesPerTitleNewestFirst() {
+        var i = CacheIndex()
+        i.touch(entry("ep:tt1:1:1", "a", daysAgo: 3))
+        i.touch(entry("ep:tt1:1:1", "b", daysAgo: 2))
+        i.touch(entry("ep:tt1:1:1", "c", daysAgo: 1))
+        i.touch(entry("ep:tt1:1:2", "d"))
+        #expect(i.entries(for: "ep:tt1:1:1").map(\.id) == ["c", "b"])
+        i.touch(entry("ep:tt1:1:1", "b")) // played again: it moves to the front, nothing is lost
+        #expect(i.entries(for: "ep:tt1:1:1").map(\.id) == ["b", "c"])
+        #expect(i.entries(for: "ep:tt1:1:2").map(\.id) == ["d"])
+    }
+
+    @Test func theIndexSurvivesItsFileAndOldFilesWithoutALimit() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("pt-cache-test-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: url) }
+        var i = CacheIndex()
+        i.limitGB = 25
+        i.touch(CacheEntry(key: "ep:tt1:1:1", id: "a", magnet: "magnet:?xt=urn:btih:a", hint: FileHint(fileIdx: 2, season: 1, episode: 1), label: "1080p", title: "Show S01E01", used: now))
+        try CacheFile.save(i, to: url)
+        #expect(CacheFile.load(url) == i)
+        try Data(#"{"entries":[]}"#.utf8).write(to: url)
+        #expect(CacheFile.load(url).limitGB == CacheIndex.defaultLimitGB)
+        #expect(CacheFile.load(url.appendingPathExtension("missing")) == CacheIndex())
     }
 }
