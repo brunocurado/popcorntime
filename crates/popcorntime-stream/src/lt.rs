@@ -25,6 +25,9 @@ pub struct LtHelper {
 struct Added {
   id: String,
   files: Vec<(String, u64)>,
+  /// bytes per piece
+  #[serde(default)]
+  piece: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -137,13 +140,13 @@ impl LtHelper {
     serde_json::from_str(&text).with_context(|| format!("libtorrent helper {path} json"))
   }
 
-  /// Add a magnet and wait for its metadata: (info-hash, files).
-  pub async fn add(&self, magnet: &str) -> Result<(String, Vec<(String, u64)>)> {
+  /// Add a magnet and wait for its metadata: (info-hash, files, bytes per piece).
+  pub async fn add(&self, magnet: &str) -> Result<(String, Vec<(String, u64)>, u64)> {
     let a: Added = self
       .post("/add", serde_json::json!({ "magnet": magnet }), ADD_TIMEOUT)
       .await
       .context("could not read torrent metadata (no peers?)")?;
-    Ok((a.id, a.files))
+    Ok((a.id, a.files, a.piece))
   }
 
   /// Download only file `idx`.

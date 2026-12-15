@@ -53,7 +53,9 @@ private func c(_ hash: String = UUID().uuidString, title: String = "Movie 2020 1
         ], episode: EpisodeRef(season: 1, episode: 2)).map(\.hash)
         #expect(!ranked.contains("pack-nohint"))
         #expect(!ranked.contains("other"))
-        #expect(ranked.first == "pack-hint")
+        // both are that episode; its own torrent goes first (a pack's pieces are
+        // bigger, so it takes longer to show the first frame)
+        #expect(ranked == ["single", "pack-hint"])
     }
 
     @Test func forAnEpisodePrefersASmallFileOverABigOneWithMoreSeeds() {
@@ -118,6 +120,45 @@ private func entry(_ key: String = "movie:tt1", kind: WatchKind = .movie, imdb: 
                    season: Int? = nil, episode: Int? = nil, position: Double = 600, duration: Double = 6000) -> ProgressEntry {
     ProgressEntry(key: key, kind: kind, imdb: imdb, title: "Film", season: season, episode: episode,
                   magnet: "magnet:?xt=urn:btih:a", position: position, duration: duration)
+}
+
+@Suite struct PackTests {
+    private let ep = EpisodeRef(season: 2, episode: 3)
+
+    private func source(_ title: String, file: String?, seeds: Int, size: String) -> Candidate {
+        Candidate(hash: String(title.hashValue), title: title, quality: "1080p", seeds: seeds, size: size, source: "Torrentio",
+                  fileIdx: file == nil ? nil : 3, fileName: file, live: true)
+    }
+
+    @Test func aSeasonPackBeatsACompleteSeriesPackWithThreeTimesTheSeeds() {
+        // what the trackers said for Westworld S02E03 on 15-Dec-2026: the complete-series
+        // pack (32 MB pieces) was picked and took 70 s to open
+        let series = source("Westworld (Complete Series) - Season 1 to 4 - Mp4 x264 AC3", file: "Westworld S02E03.mp4", seeds: 186, size: "1.74 GB")
+        let season = source("Westworld.S02.1080p.BluRay.x265-RARBG", file: "Westworld.S02E03.1080p.BluRay.x265-RARBG.mp4", seeds: 56, size: "926.24 MB")
+        #expect(Pick.best([series, season], episode: ep)?.title == season.title)
+    }
+
+    @Test func theEpisodesOwnTorrentBeatsASeasonPackAtSimilarHealth() {
+        let single = source("Westworld S02E03 1080p AMZN WEB-DL HEVC x265-GIRAYS", file: nil, seeds: 50, size: "1 GB")
+        let season = source("Westworld.S02.1080p.BluRay.x265-RARBG", file: "Westworld.S02E03.1080p.BluRay.x265-RARBG.mp4", seeds: 56, size: "926.24 MB")
+        #expect(Pick.best([season, single], episode: ep)?.title == single.title)
+    }
+
+    @Test func aPackStillWinsWhenNothingElseIsAlive() {
+        let single = source("Westworld S02E03 720p WEB H264-DEFLATE", file: nil, seeds: 1, size: "1.7 GB")
+        let series = source("Westworld (2016) S01-S04 (1080p BluRay x265)", file: "Westworld (2016) - S02E03.mkv", seeds: 51, size: "1.2 GB")
+        #expect(Pick.best([single, series], episode: ep)?.title == series.title)
+    }
+
+    @Test func knowsAPackOfSeveralSeasonsByItsName() {
+        for name in ["Westworld (Complete Series) - Season 1 to 4", "Westworld (2016) S01-S04 (1080p)", "Westworld S01 - S04", "Show Seasons 1-3 1080p",
+                     "Westworld: Dove Tutto È Concesso - Stagione 01-04", "Мир дикого Запада / Westworld / Сезон: 1-4 из 4"] {
+            #expect(Pick.matches(Pick.severalSeasons, name), "\(name)")
+        }
+        for name in ["Westworld.S02.1080p.BluRay.x265-RARBG", "Westworld Season 2 Complete 720p", "Westworld S02E03 1080p", "Мир Дикого запада / Сезон: 2 / Серии: 1-10"] {
+            #expect(!Pick.matches(Pick.severalSeasons, name), "\(name)")
+        }
+    }
 }
 
 @Suite struct LibraryTests {

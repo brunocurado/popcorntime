@@ -4,8 +4,9 @@ Why: on Bruno's line libtorrent over TCP measured a 6.65 MB/s median against
 ~1 MB/s for librqbit, and uTP sank libtorrent itself to ~0.7 MB/s — so TCP only.
 
 Protocol (all on 127.0.0.1, port printed as "READY <port>" on stdout):
-  POST /add     {"magnet"}            -> {"id", "files": [[name, size], ...]}  (waits for metadata;
-                                         none to wait for when the torrent was kept)
+  POST /add     {"magnet"}            -> {"id", "files": [[name, size], ...], "piece"}  (waits for
+                                         metadata; none to wait for when the torrent was kept;
+                                         piece: bytes per piece)
   POST /select  {"id", "idx"}         -> {"ok": true}   download only that file
   GET  /stream/<id>/<idx>[/<name>]    -> the file, Range-capable; pieces at the read
                                          position get deadlines so they come first
@@ -61,7 +62,11 @@ CHUNK = 256 * 1024
 # deadlines on what the player reads next (see request_queue_time below for
 # what makes those deadlines count).
 HEAD_BYTES = 8 * 1024 * 1024  # container header and the first seconds of film
-TAIL_BYTES = 1024 * 1024  # index at the end (mkv cues, mp4 moov)
+TAIL_BYTES = 1024 * 1024  # index at the end (mkv cues)
+# An mp4 that keeps its index (moov) at the end cannot show a frame without
+# all of it, and for an hour of film it is 2-4 MB (measured on two episodes:
+# 2.22 MB and 3.47 MB): fetch that much of the end from the first moment.
+TAIL_BYTES_MP4 = 4 * 1024 * 1024
 BOOT_MAX_S = 30
 # No progress for this long with the file unfinished: ask the trackers and
 # the DHT again for peers (at most every REANNOUNCE_EVERY seconds).
@@ -195,7 +200,12 @@ def select(tid, idx):
     while h.get_file_priorities()[idx] == 0 and time.time() - t0 < 3:
         time.sleep(0.01)
     head = range(first, min(first + -(-HEAD_BYTES // plen), last + 1))
-    tail = range(max(first, last + 1 - -(-TAIL_BYTES // plen)), last + 1)
+    name = ti.files().file_path(idx).lower()
+    tail_bytes = TAIL_BYTES_MP4 if name.endswith((".mp4", ".m4v", ".mov")) else TAIL_BYTES
+    # counted from the file's own end: its last piece may hold only a few KB of it
+    fs0 = ti.files()
+    end = fs0.file_offset(idx) + fs0.file_size(idx)
+    tail = range(max(first, (max(fs0.file_offset(idx), end - tail_bytes)) // plen), last + 1)
     ends = set(head) | set(tail)
     h.prioritize_pieces([7 if p in ends else 0 for p in range(ti.num_pieces())])
     try:
@@ -368,7 +378,7 @@ class Handler(BaseHTTPRequestHandler):
             b = self.body()
             if self.path == "/add":
                 tid, files = add(b["magnet"])
-                self.send_json(200, {"id": tid, "files": files})
+                self.send_json(200, {"id": tid, "files": files, "piece": handle(tid).torrent_file().piece_length()})
             elif self.path == "/select":
                 select(b["id"], int(b["idx"]))
                 self.send_json(200, {"ok": True})

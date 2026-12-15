@@ -222,7 +222,8 @@ final class PlayerModel {
                 self.info = i
                 let torrent = i.key ?? ""
                 AppLog.write("stream", ["torrent": AppLog.short(torrent), "file": i.fileName, "mb": (i.fileSize / 1_048_576).rounded(),
-                                        "engine": i.engine, "after_s": Date().timeIntervalSince(self.began)])
+                                        "piece_kb": ((i.pieceBytes ?? 0) / 1024).rounded(), "engine": i.engine,
+                                        "after_s": Date().timeIntervalSince(self.began)])
                 // whatever was fetched ahead is this stream now, or was stopped by it
                 self.app.ahead = nil
                 self.app.cache.record(self.request, source: source, id: torrent)

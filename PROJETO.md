@@ -70,14 +70,26 @@ Três causas encontradas e corrigidas no mesmo dia:
 2. **Fontes largadas no arranque.** A 15-Dez às 17:08 a app largou três fontes seguidas, cada uma ~27 s depois de arrancar (registo do motor: `stream_play` às 20:08:05, 20:08:32, 20:09:00 UTC, nova procura às 20:09:28). A regra de velocidade julgava o arranque, em que só as pontas do ficheiro são pedidas. Agora o arranque não é julgado e «lenta de mais» espera 60 s enquanto o filme não abriu. A causa exata daquela noite não ficou registada (a app ainda não tinha registo próprio): é a explicação mais provável, não um facto medido.
 3. **Janela tapada.** Com a janela tapada ou minimizada o filme abrandava (3,6 s de filme em 6 s) e o som adiantava-se 2 s. A camada de vídeo passa a dizer ao mpv para saltar o fotograma quando não há desenho: 5,6 s em 6 s, som e imagem juntos.
 
+## O episódio 3 visto pelo registo da app (15-Dez, 18:41)
+Primeira noite com registo próprio (`app.2026-12-15.log`), Westworld S02E03:
+- Stream em 1,75 s; **ficheiro aberto só aos 70,6 s**, com 76 MB descarregados. Sem trocas de fonte (às 17:08, na versão anterior, tinham sido três seguidas).
+- Causa, lida no ficheiro guardado (`tools/auditoria/onde_esta_o_indice.py`): a fonte escolhida era um pack da série inteira (66 GB) com **peças de 32 MB**, e o mp4 tem o índice (moov, 2,22 MB) no fim. O leitor precisa de uma peça inteira em cada ponta: 64 MB antes do primeiro fotograma.
+- Porque foi escolhida (`tools/auditoria/sonda_fontes.py`): para uma série de 2018 os torrents de episódio único estão mortos (3695 seeds publicados, fora do topo ao vivo); ao vivo mandam os packs, e o da série inteira tinha 186 seeds contra 56 do pack da temporada (peças de 8 MB).
+- Correção: um pack de várias temporadas perde 3 pontos na escolha e um pack de temporada 1 (`Pick.seriesPackPenalty`, `seasonPackPenalty`, com teste que reproduz este caso). O motor passa a dizer o tamanho da peça e a app regista-o (`piece_kb`), para a próxima afinação ter dados. Num mp4 o arranque pede logo 4 MB do fim, contados do fim do ficheiro.
+- Acerto de legendas: «já estavam certas» (desvio 0,25 s, confiança 3,71) em 67 s. O episódio 4 começou a ser adiantado aos 7 min, com o 3 completo em disco.
+
+## Pedidos do Bruno a 15-Dez à noite (feitos, por instalar)
+- **Fundo da ficha de filme:** o do catálogo tem 896 px (o «original» é o mesmo ficheiro). Passa a usar primeiro a imagem das fichas de série (metahub, 1920×1080, pelo id do IMDb), depois uma captura do filme (1280 px), e a do catálogo no fim.
+- **Cinema indiano fora das listas:** pela língua do filme (hi, ta, te, ml, kn, bn, mr, pa, gu, or, as, bh), ligado por omissão, no menu de ordenar; uma pesquisa pelo nome continua a encontrar. Medido: 10 escondidos nos 173 mais recentes.
+- **Aviso do motor de reserva** por baixo da barra, com o comando e botão de copiar.
+- **Prateleira «Episódios novos»** nas séries: o que saiu desde a última vez que se viu cada série seguida (favoritos, Ver depois, vistas nos últimos 120 dias). Pôr uma série antiga em dia não traz nada para aqui.
+
 ## Por fazer / por provar
-1. **Aviso quando o motor rápido falha** (libtorrent em falta → motor de reserva, ~6× mais lento): hoje só se vê nas Definições e no painel «i» do leitor.
-2. **Prateleira «Episódios novos»** para as séries seguidas.
-3. **Confirmar num torrent real** as esperas a meio do filme (`tools/auditoria/arranque_motor.py 3`) e ler o `app.<data>.log` depois de uma noite de uso do Bruno.
-4. **O Bruno ver:** vidro sobre o filme, legendas do mpv (tamanho, posição), arrastar a janela pela barra do leitor.
-5. **Continuar por cima do que já desceu noutra fonte:** não construído (0 de 8 episódios tinham fonte gémea). Com a cache, reabrir o mesmo torrent já continua de onde ficou.
-6. Instalada a 15-Dez (18:38) a versão `5a97a43` em `/Applications/Popcorn Time.app`; a anterior (`c013021`) está em `mac/dist/anterior/` até esta ser validada.
-7. Push do branch para o fork (`origin`): há commits locais por enviar.
+1. **Instalar** a versão com tudo isto (a app estava aberta com o episódio 3): `mac/build.sh --install` com a app fechada. A instalada é a `5a97a43`; a anterior a essa está em `mac/dist/anterior/`.
+2. **Confirmar num torrent real** as esperas a meio do filme (`tools/auditoria/arranque_motor.py 3`, com a linha livre) e ler o `app.<data>.log` da próxima noite: tempo até abrir (`file-open after_s`) contra `piece_kb`.
+3. **O Bruno ver:** o fundo novo dos filmes, a lista sem cinema indiano, a prateleira de episódios novos quando houver algum, o vidro sobre o filme e as legendas.
+4. **Peças grandes:** quando só há packs vivos o arranque continua lento (duas peças inteiras). Ideia por medir: servir os blocos já chegados de uma peça ainda por verificar.
+5. Push do branch para o fork (`origin`): há commits locais por enviar.
 
 ## Limites
 - Um separador por catálogo: Filmes e Séries. Sem contas, onboarding nem região.

@@ -116,6 +116,18 @@ public enum Pick {
         return 1.5
     }
 
+    /// A torrent holding several seasons ("Complete Series", "S01-S04",
+    /// "Season 1 to 4", "Stagione 01-04", "Сезон: 1-4").
+    static let severalSeasons = #"complete\s+series|\bs\d{1,2}\s*[-–]\s*s?\d{1,2}\b|seasons?\s*\d{1,2}\s*(to|[-–])\s*\d{1,2}|stagion[ei]\s*\d{1,2}\s*[-–]\s*\d{1,2}|сезон[ыа]?:?\s*\d{1,2}\s*[-–]\s*\d{1,2}|\bintegrale?\b"#
+
+    /// What being a pack costs an episode's source. A torrent's pieces are
+    /// sized for the whole torrent, and the player needs whole pieces at both
+    /// ends of the file before the first frame. Measured on 15-Dec-2026: a
+    /// complete-series pack had 32 MB pieces (64 MB before the picture, 70 s);
+    /// a season pack 8 MB; single-episode torrents have 1-2 MB.
+    public static let seasonPackPenalty = 1.0
+    public static let seriesPackPenalty = 3.0
+
     public static func episodeTag(_ season: Int, _ episode: Int) -> String {
         String(format: "S%02dE%02d", season, episode)
     }
@@ -150,6 +162,10 @@ public enum Pick {
             let own = text.uppercased().replacingOccurrences(of: #"\s+"#, with: ".", options: .regularExpression)
             if own.contains(episode.tag) { score += 0.5 }
             else if c.fileName == nil, c.fileIdx == nil { return nil } // pack without a file hint
+            let torrent = c.title.uppercased().replacingOccurrences(of: #"\s+"#, with: ".", options: .regularExpression)
+            if !torrent.contains(episode.tag) {
+                score -= matches(severalSeasons, c.title) ? seriesPackPenalty : seasonPackPenalty
+            }
         }
         return score
     }

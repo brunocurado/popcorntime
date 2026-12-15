@@ -66,6 +66,9 @@ pub struct StreamInfo {
   pub engine: String,
   /// The torrent's info-hash: names its kept files ("" with librqbit, which keeps none).
   pub key: String,
+  /// Bytes per piece (0 when unknown). The player needs whole pieces at both
+  /// ends of the file before the first frame: big pieces, slow start.
+  pub piece_bytes: f64,
 }
 
 /// A torrent being fetched ahead of time (the next episode).
@@ -444,9 +447,11 @@ impl StreamEngine {
         CACHE_CAP_BYTES / (1024 * 1024 * 1024)
       )
     };
+    let mut piece_bytes = 0u64;
     let (cur, name, size) = match &self.backend {
       Backend::Lt(h) => {
-        let (key, files) = h.add(magnet).await?;
+        let (key, files, piece) = h.add(magnet).await?;
+        piece_bytes = piece;
         {
           // the torrent fetched ahead is the one asked for: it plays now.
           // Any other one fetched ahead stops (it would share the line).
@@ -560,6 +565,7 @@ impl StreamEngine {
       remux_error: None,
       engine: self.engine_name().to_string(),
       key,
+      piece_bytes: piece_bytes as f64,
       url,
       file_name: basename(&name).to_string(),
       file_size: size as f64,
@@ -637,7 +643,7 @@ impl StreamEngine {
     let Backend::Lt(h) = &self.backend else {
       anyhow::bail!("fetching ahead needs libtorrent");
     };
-    let (key, files) = h.add(magnet).await?;
+    let (key, files, _) = h.add(magnet).await?;
     let playing = self.current.lock().await.as_ref().map(|c| c.key.clone());
     // a season pack already playing: choosing another file in it would take
     // the picture away from the episode on screen

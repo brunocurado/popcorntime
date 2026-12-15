@@ -244,6 +244,8 @@ public struct StreamInfo: Decodable, Sendable {
     public var engine: String
     /// the torrent's info-hash: names its kept files ("" when the engine keeps none)
     public var key: String?
+    /// bytes per piece (0 or nil when unknown)
+    public var pieceBytes: Double?
 }
 
 /// A torrent being fetched ahead of time (the next episode).
