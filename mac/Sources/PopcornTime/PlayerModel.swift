@@ -859,6 +859,7 @@ final class PlayerModel {
                      "display-fps", "estimated-display-fps", "mistimed-frame-count", "vo-delayed-frame-count"] {
             d[name] = mpv?.getProperty(name) ?? "-"
         }
+        d["frames-drawn"] = String(mpv?.framesDrawn ?? -1)
         return d
     }
 

@@ -4,13 +4,22 @@
 App de Mac para ver filmes e séries por streaming de torrents, sem biblioteca em disco: Filmes (YTS + fontes extra) e Séries (Cinemeta), leitor nativo mpv, legendas PT, cache apagada no fim.
 
 ## Estado (15-Dez-2026)
-- Instalado: `/Applications/Popcorn Time Nightly.app`, build de 7-Dez-2026 21:35 = commit `62e6520`.
-- Auditoria de performance, UX e UI feita a 15-Dez (só leitura; nada alterado no código).
-- Direção de UI dada pelo Bruno a 15-Dez: Liquid Glass, linguagem da Apple, segundo `~/projects/liquid-glass-macos-guide.md`.
+- **Decisão do Bruno (15-Dez):** sair do Tauri para app nativa SwiftUI com Liquid Glass (guia `~/projects/liquid-glass-macos-guide.md`); marcar vistos à mão e favoritos; fonte que seca a meio → continuar noutra.
+- **App nova:** `mac/` (SwiftUI) + `crates/popcorntime-engine` (o motor Rust atrás de uma porta local). Branch `nativo-swiftui`. Pacote: `mac/dist/Popcorn Time.app` (28 MB, bundle id `app.popcorntime.mac`), feito por `mac/build.sh`.
+- **App antiga (Tauri):** continua instalada e intacta em `/Applications/Popcorn Time Nightly.app` (build de 7-Dez, commit `62e6520`). O código Tauri (`apps/desktop`, `crates/popcorntime-tauri`) não foi tocado. Só sai quando o Bruno der a nova por boa.
+- Xcode não foi preciso: as Command Line Tools (Swift 6.4.4) compilam SwiftUI e `glassEffect`. Só falta o macro `@State`; a app usa `@Local` (`mac/Sources/PopcornTime/Support.swift`), que faz o mesmo.
 
-## Auditoria de 15-Dez-2026: o que se mediu
+## Como está feita a app nova
+- `crates/popcorntime-engine`: binário que a app lança. `--cache <dir> --logs <dir>`, escreve `READY <porta> <token>`, responde a `POST /rpc/<comando>` em 127.0.0.1 (cabeçalho `x-pt-token`). Sai sozinho quando a app desaparece e apaga a cache do stream. Registo: `~/Library/Logs/app.popcorntime.mac/motor.<data>.log` (uma linha `rpc ok cmd=… ms=…` por comando).
+- `mac/Sources/PopcornCore`: modelos, cliente do motor, escolha de fontes (`Pick`, portado de `pick.ts`), biblioteca (`Library`), regra de abandono de fonte (`StreamWatch`), leitura da biblioteca antiga (`LegacyImport`). Testes: `swift test` (27).
+- `mac/Sources/CMpv`: o leitor mpv (libmpv por `dlopen`, camada OpenGL), vindo do `mpv_view.m`. As legendas são entregues ao mpv (`sub-add`, `sub-delay`), que as desenha no fotograma certo.
+- `mac/Sources/PopcornTime`: a interface. Catálogos com barra em vidro (separadores, géneros, ordenar, pesquisa), páginas de filme e série, leitor com ilhas de vidro sobre o filme, Definições (⌘,).
+- Biblioteca: `~/Library/Application Support/app.popcorntime.mac/library.json` (progresso, Ver depois, Favoritos, vistos à mão). No primeiro arranque traz a da app antiga (localStorage do WebKit), sem lhe mexer.
+- Autoteste: `mac/tools/autoteste.sh ui|play …` corre a app numa pasta de dados à parte, sem vir para a frente, e devolve um relatório JSON e capturas.
 
-Uso real, dos logs da app (`~/Library/Logs/app.popcorntime.nightly/PopcornTime.2026-12-09…14.log`):
+## Medido a 15-Dez-2026
+
+Uso real da app antiga (logs de 9 a 14-Dez):
 
 | Comando | n | mediana (s) | p90 (s) | máx (s) |
 |---|---|---|---|---|
@@ -19,41 +28,40 @@ Uso real, dos logs da app (`~/Library/Logs/app.popcorntime.nightly/PopcornTime.2
 | `subtitle_sync` | 16 | 7,08 | 132 | 233 |
 | `subtitles_list` | 10 | 0,79 | 0,99 | 1,56 |
 | `yts_list_movies` | 5 | 0,80 | 0,84 | 0,96 |
-| `providers` (API morta do popcorntime.app) | 5 | 0,59 | 1,07 | 1,09 |
 
-- `subtitle_sync`: 16 chamadas, 6 erros, 8 sem conclusão, 2 aplicadas.
-- `open_in_vlc`: 5 vezes em 10 reproduções.
-- `PopcornTime.console.log` (gravação do tokio-console): 149,8 MB em 6 dias.
+- `subtitle_sync`: 16 chamadas, 6 erros, 8 sem conclusão, 2 aplicadas. `open_in_vlc`: 5 vezes em 10 reproduções.
+- `PopcornTime.console.log` (tokio-console): 149,8 MB em 6 dias. O motor novo não o tem.
 
-Interface (build servido com a ponte Tauri simulada, Chrome headless; `tools/auditoria/ui-probe.mjs`, capturas em `tools/auditoria/provas/`):
-- Janela de origem 800×720: o primeiro cartaz começa aos 300 px (42% da altura é cabeçalho, pesquisa e 22 géneros).
-- Capas: ficheiro de 230×345 px mostrado a 269 px CSS numa janela de 1440 (538 px reais em ecrã retina): 2,3× esticado.
-- Barra de cima do leitor: 136 px (3 linhas) a 800 px de largura, 96 px a 1440.
-- Trocar Filmes → Séries → Filmes repete `yts_list_movies` (a lista, a pesquisa e a posição perdem-se).
-- Faixa do topo da ficha (filme e série) fica 48 px curta à direita: `max-width:100%` do Tailwind anula o `w-[calc(100%+3rem)]`.
-- Bundle: JS 1,18 MB num só ficheiro, CSS 524 KB, 142 SVG de bandeiras, `intro.m4a` 1,7 MB.
+Arranque do stream (torrent Sintel, medianas de 3 rondas; `tools/auditoria/arranque_motor.py` lê pelo motor como um leitor):
 
-## Próximo passo
-Liquid Glass nativo no leitor (plano abaixo), à espera do «siga» do Bruno.
+| | Como estava (ficheiro inteiro pedido desde o início) | Agora (só as duas pontas no arranque) |
+|---|---|---|
+| Primeiros 64 KB / últimos 64 KB | 25 s (primeiros 512 KB, `primeiras_pecas.py` variante A) | 1,5 s / 1,8 s |
+| Primeiros 4 MB | não medido | 5,3 s (20,8 s com cabeça de 2 MB em vez de 8) |
+| Primeiros 32 MB, por ordem | não medido | 32 s |
+| Maior espera entre dois blocos lidos | não medido | 7,2 s |
+| Na app: do Play ao ficheiro aberto no mpv | 33 s | 6,8 s (1 corrida) |
 
-## Pedidos em aberto (15-Dez-2026)
-- Botão para marcar episódios como vistos à mão, e favoritos. Hoje: «✓ visto» só aparece sozinho aos 92% do episódio (`lib/library.ts`, `WATCHED_RATIO`); existe «+ Ver depois» por filme/série, não há favoritos nem marcação manual.
-- Pergunta do Bruno: trocar o Tauri por app nativa SwiftUI para ter o Liquid Glass completo. Por decidir. Factos medidos: o motor (`popcorntime-stream` + `popcorntime-yts-client`, 6175 linhas) não depende do Tauri; a interface em uso são 4275 linhas de TS/TSX; neste Mac só há Command Line Tools (Swift 6.4.4), sem Xcode.
-- A biblioteca (progresso, Ver depois) vive no `localStorage` da WebView (`pt.library.v1`): numa app nativa tem de ser migrada para ficheiro.
+- Causa (`tools/auditoria/quem_segura.py`): a peça por que o leitor espera tem 6 de 8 blocos feitos e 1 ou 2 pedidos a peers a 0–14 KB/s com 6 a 24 pedidos pendentes, enquanto outro peer envia 4 MB/s. O libtorrent só volta a pedir um bloco a outro peer quando esse não tem mais nada para pedir.
+- Correção em `ltstream.py`: no arranque só as pontas do ficheiro são pedidas (8 MB à cabeça, 1 MB à cauda); quando chegam, ou ao fim de 30 s, abre o ficheiro inteiro com deadlines na janela de leitura, como antes.
+- **Não resolvido:** depois do arranque os mesmos peers lentos ainda custam esperas de 5 a 9 s (salto para os 30% do filme: 15 s até haver imagem). Testado sem ganho claro (3 rondas cada, intervalos sobrepostos): pedir só a janela do leitor (2 e 8 MB, com e sem deadlines), deadlines, `sequential_download`, tempos de espera curtos, desligar o peer lento que segura a peça (`quem_segura.py kick=true`: 2 de 3 rondas melhores, 1 igual).
+- Num torrent real (episódio de 928 MB, peças de 8 MB) duas corridas de 70 s deram 32 a 64 MB e resultados demasiado dispersos para concluir. Com peças de 8 MB, o primeiro byte só chega com a peça 0 inteira.
+- Erros meus pelo caminho, corrigidos: peças a irem para o ficheiro `.parts` (o leitor lia um ficheiro vazio, 47 s até abrir); torrent dado como «finished» com poucas peças pedidas (42 peers para 4), resolvido com `close_redundant_connections: false`.
 
-## Plano Liquid Glass (motor da Apple, não CSS)
-O guia é SwiftUI e a app é Tauri (React dentro de WKWebView): `glassEffect()` não existe na página. A via é a do Estúdio WOW (`~/projects/estudio-wow/src-tauri/src/vidro.rs` + `web/estudio-vidro.js`): `NSGlassEffectView` dentro de `NSGlassEffectContainerView`, por baixo da página transparente, nos retângulos que a página envia; fundo `NSVisualEffectView` `.behindWindow`.
+Interface nova (capturas do autoteste, janela 1240×800): primeiro cartaz aos ~100 px (eram 300), 7 colunas, capas de 500×750. Barra do leitor: duas ilhas no topo e uma barra em baixo; peers, MB/s e motor no painel «i».
 
-1. Base nativa: `objc2-app-kit` 0.3.1 → ≥ 0.3.2 (feature `NSGlassEffectView`), feature `macos-private-api` + `"macOSPrivateApi": true`, janela `.transparent(true)`, módulo `glass.rs` portado do `vidro.rs`, comando `glass_apply`.
-2. Ordem das vistas: fundo · vídeo mpv · vidro · página. Em `mpv_view.m` o vídeo passa a entrar por baixo do contentor de vidro, e o `drawsBackground` deixa de voltar a `YES` ao fechar o leitor.
-3. Leitor: controlos em ilhas de vidro a flutuar sobre o filme (fechar + título · legendas · ações · barra de tempo), a esconder sozinhos; estado técnico (peers, MB/s, motor) num painel «i».
-4. Catálogo: cabeçalho em ilhas sobre o fundo fosco, sem conteúdo a passar por baixo (o vidro nativo não amostra a página); géneros numa linha; grelha com `auto-fill`.
-5. Fichas de filme/série: cor sólida do tema (uma folha por cima da página não pode ter vidro nativo).
-6. Preferências: Vidro ligado/desligado, Fosco/Transparente; respeitar «Reduzir transparência».
-7. Prova: script `tools/ver-vidro.sh` para o Bruno ver lado a lado, sem instalar por cima da app dele.
+Teste de reprodução na app empacotada (Sintel, `mac/tools/autoteste.sh play`, 1 corrida): stream em 2,1 s, ficheiro aberto aos 6,8 s, a tocar aos 8,2 s; libtorrent, descodificação por hardware (videotoolbox); 14 legendas listadas com a impressão digital do ficheiro (`hashed: true`); legenda entregue ao mpv e desenhada por ele (captura), acerto manual aplicado (`sub-delay 0,5`); salto para os 266 s com imagem 15,1 s depois; pausa segura o relógio; posição guardada ao fechar (268,5 s); stream apagado. Nos primeiros 12 s o mpv contou 45 fotogramas largados com a janela atrás de outras: por ver com a janela à frente.
+
+## Por fazer / por provar
+1. **O Bruno ver a app:** vidro sobre o filme, legendas do mpv (tamanho, posição), fluidez, arrastar a janela pela barra do leitor (`WindowDragGesture`, por provar com rato real). Abrir sem instalar: `open "mac/dist/Popcorn Time.app"`.
+2. **Fonte que seca a meio** (pedido do Bruno, 15-Dez): a regra (`StreamWatch`) passa nos testes e a troca para outra fonte no mesmo segundo está escrita; falta um teste ao vivo.
+3. **Continuar por cima do que já desceu** (pedido do Bruno, 15-Dez): só é possível com outro torrent que tenha o mesmo ficheiro byte a byte. Por fazer: procurar fonte com o mesmo nome e tamanho exato, entregar-lhe o ficheiro parcial e deixar o libtorrent verificar. Antes, medir quantas vezes existe uma fonte gémea.
+4. Esperas de 5 a 9 s depois do arranque (ver «Não resolvido» acima).
+5. Instalar em `/Applications/Popcorn Time.app` (`mac/build.sh --install`) e, depois de validada, retirar a app e o código Tauri.
+6. Push do branch para o fork (`origin`).
 
 ## Limites
 - Um separador por catálogo: Filmes e Séries. Sem contas, onboarding nem região.
 - Áudio original com legendas, nunca dobragens. Ficheiros pequenos (episódio ≈ 1 GB), cache apagada no fim.
-- Trocar a app em `/Applications` e fazer push só com «avança» do Bruno.
-- Nunca medir a rede enquanto ele está a ver um filme.
+- Nunca medir a rede enquanto ele está a ver um filme (`pgrep -f "Popcorn Time"` antes de qualquer teste de stream).
+- Liquid Glass é o motor da Apple (`glassEffect`, `NSVisualEffectView`), nunca imitação.

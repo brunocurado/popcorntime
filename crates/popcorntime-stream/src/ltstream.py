@@ -8,8 +8,7 @@ Protocol (all on 127.0.0.1, port printed as "READY <port>" on stdout):
   POST /select  {"id", "idx"}         -> {"ok": true}   download only that file
   GET  /stream/<id>/<idx>[/<name>]    -> the file, Range-capable; pieces at the read
                                          position get deadlines so they come first
-  GET  /status/<id>                   -> {"progress_bytes", "total_bytes", "download_rate", "peers", "state",
-                                          "stalled_s"} (seconds with nothing coming in; 0 when all is in)
+  GET  /status/<id>                   -> {"progress_bytes", "total_bytes", "download_rate", "peers", "state"}
   POST /remove  {"id"} | {"all": true} -> {"ok": true}   torrent and files dropped
   GET  /list                          -> {"ids": [...]}
 One torrent streams at a time; the Rust side enforces that.
@@ -18,10 +17,12 @@ One torrent streams at a time; the Rust side enforces that.
 import json
 import os
 import re
+import socket
 import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from select import select as select_sockets
 
 import libtorrent as lt
 
@@ -31,17 +32,21 @@ METADATA_TIMEOUT = 240
 PIECE_WAIT = 180  # a reader gives up after this long without the piece
 WINDOW_BYTES = 24 * 1024 * 1024  # read-ahead that gets deadlines
 CHUNK = 256 * 1024
-# The start. Measured (tools/auditoria/primeiras_pecas.py, 3 rounds): with the
-# whole file wanted from the first second, the first 512 KB of it arrived
-# after a median 25 s, with 30-120 MB of other pieces already in: their blocks
-# had been asked from the first peers to connect, some of them slow, and
-# libtorrent only asks a block again from someone else when there is nothing
-# else left to ask for. So at first ONLY what the player is reading is wanted
-# (head, tail, a small window at each reader): 1.7-3.6 s for the same bytes.
-# Once this much of the file is in (or this long passed) the rest opens up.
-STRICT_WINDOW = 8 * 1024 * 1024
-OPEN_AFTER_BYTES = 16 * 1024 * 1024
-OPEN_AFTER_S = 45
+# The start: both ends of the file first, and alone.
+# Measured on Sintel (tools/auditoria/primeiras_pecas.py, arranque_motor.py,
+# medians of 3): with the whole file wanted from the first second the first
+# 512 KB arrived after 25 s, with 30-120 MB of other pieces already in; with
+# only the two ends wanted, the first and last 64 KB after 1.5 s and 1.8 s
+# and the first 4 MB after 5 s (21 s with a 2 MB head).
+# Why (tools/auditoria/quem_segura.py): blocks of the awaited piece sit with
+# crawlers (0-14 KB/s, 6-24 requests pending) while one peer sends 4 MB/s,
+# and libtorrent only asks a block again from someone else when that peer has
+# nothing else to ask for. With nothing else wanted, everyone works on them.
+# Once both ends are in (or BOOT_MAX_S passed) the whole file is wanted. From
+# then on the same crawlers still cost waits of 5-9 s now and then: not solved.
+HEAD_BYTES = 8 * 1024 * 1024  # container header and the first seconds of film
+TAIL_BYTES = 1024 * 1024  # index at the end (mkv cues, mp4 moov)
+BOOT_MAX_S = 30
 # No progress for this long with the file unfinished: ask the trackers and
 # the DHT again for peers (at most every REANNOUNCE_EVERY seconds).
 STALL_S = 15
@@ -64,6 +69,10 @@ ses = lt.session({
     "piece_timeout": 4,
     "request_timeout": 5,
     "strict_end_game_mode": False,
+    # With only the two ends wanted they are all in for a moment: libtorrent
+    # then calls the torrent finished and, by default, hangs up on every seed
+    # (measured without this: 42 peers to 4 in 10 s, half a minute to recover)
+    "close_redundant_connections": False,
 })
 
 torrents = {}  # id (info-hash hex) -> handle
@@ -105,14 +114,24 @@ def select(tid, idx):
     if h is None:
         raise KeyError(tid)
     ti = h.torrent_file()
+    plen = ti.piece_length()
     first, last = file_pieces(h, idx)
-    # container headers / indexes sit at both ends (mkv cues, mp4 moov):
-    # the only pieces wanted until a reader asks for more
-    boot = set(range(first, min(first + 4, last + 1))) | {last}
-    h.prioritize_pieces([7 if p in boot else 0 for p in range(ti.num_pieces())])
+    # The file itself must be wanted, or libtorrent keeps its pieces in a side
+    # ".parts" file and the reader finds an empty file. libtorrent applies file
+    # priorities a moment later (after its disk thread) and then rewrites every
+    # piece priority from them: wait for that before narrowing down.
+    h.prioritize_files([4 if i == idx else 0 for i in range(ti.files().num_files())])
+    t0 = time.time()
+    while h.get_file_priorities()[idx] == 0 and time.time() - t0 < 3:
+        time.sleep(0.01)
+    head = range(first, min(first + -(-HEAD_BYTES // plen), last + 1))
+    tail = range(max(first, last + 1 - -(-TAIL_BYTES // plen)), last + 1)
+    ends = set(head) | set(tail)
+    h.prioritize_pieces([7 if p in ends else 0 for p in range(ti.num_pieces())])
+    now = time.time()
     with lock:
-        selected[tid] = {"idx": idx, "first": first, "last": last, "strict": True, "wanted": set(boot),
-                         "since": time.time(), "bytes": -1, "moved": time.time(), "announced": 0.0}
+        selected[tid] = {"idx": idx, "first": first, "last": last, "ends": ends, "boot": True, "since": now,
+                         "bytes": -1, "moved": now, "announced": 0.0}
 
 
 def chosen(tid):
@@ -120,24 +139,11 @@ def chosen(tid):
         return selected.get(tid)
 
 
-def open_up(tid, h, st):
-    """The start is over: the whole file may download, readers keep their deadlines."""
-    if not st["strict"]:
-        return
-    st["strict"] = False
-    n = h.torrent_file().files().num_files()
-    h.prioritize_files([4 if i == st["idx"] else 0 for i in range(n)])
-
-
-def maybe_open(tid, h, st):
-    now = time.time()
-    if not st["strict"] or now - st.get("checked", 0) < 0.5:
-        return
-    st["checked"] = now
-    size = h.torrent_file().files().file_size(st["idx"])
-    done = h.file_progress()[st["idx"]]
-    if done >= min(OPEN_AFTER_BYTES, size) or time.time() - st["since"] >= OPEN_AFTER_S:
-        open_up(tid, h, st)
+def end_boot(h, st):
+    """Both ends are in (or took too long): the whole file may download."""
+    if st["boot"] and (all(h.have_piece(p) for p in st["ends"]) or time.time() - st["since"] > BOOT_MAX_S):
+        st["boot"] = False
+        h.prioritize_pieces([4 if st["first"] <= p <= st["last"] else 0 for p in range(h.torrent_file().num_pieces())])
 
 
 def file_pieces(h, idx):
@@ -167,7 +173,6 @@ def status(tid):
         fs = h.torrent_file().files()
         done, total = h.file_progress()[st["idx"]], fs.file_size(st["idx"])
         out["progress_bytes"], out["total_bytes"] = done, total
-        maybe_open(tid, h, st)
         now = time.time()
         if done > st["bytes"]:
             st["bytes"], st["moved"] = done, now
@@ -179,45 +184,45 @@ def status(tid):
                 h.force_dht_announce()
             except Exception:  # noqa: BLE001 - older bindings lack one of them
                 pass
-        out["stalled_s"] = 0 if done >= total else int(now - st["moved"])
     return out
 
 
-def wait_piece(h, piece, tid):
-    """Deadlines on the read window, then block until `piece` is on disk."""
+def wait_piece(h, piece, tid, gone=lambda: False):
+    """Block until `piece` is on disk. `gone` says the client hung up."""
     ti = h.torrent_file()
-    plen = ti.piece_length()
     st = chosen(tid)
     # never past the end of the streamed file (a pack's next episode)
     last = st["last"] if st is not None else ti.num_pieces() - 1
-    if st is not None and st["strict"]:
-        maybe_open(tid, h, st)
-    if st is not None and st["strict"]:
-        # the start: just this reader's small window, nothing else competes
-        for p in range(piece, min(piece + max(2, STRICT_WINDOW // plen), last + 1)):
-            if p not in st["wanted"]:
-                st["wanted"].add(p)
-                h.piece_priority(p, 7)
-        t0 = time.time()
-        while not h.have_piece(piece):
-            if handle(tid) is None or time.time() - t0 > PIECE_WAIT:
-                return False
-            time.sleep(0.05)
-        return True
-    window = max(2, WINDOW_BYTES // plen)
+    window = max(2, WINDOW_BYTES // ti.piece_length())
+
+    def booting():  # no deadlines meanwhile: they would make other pieces wanted
+        return st is not None and st["boot"]
+
     if h.have_piece(piece):
-        # keep the window ahead busy anyway
-        for k, p in enumerate(range(piece + 1, min(piece + window, last + 1))):
-            if not h.have_piece(p):
-                h.set_piece_deadline(p, 300 + 150 * k)
+        if not booting():
+            # keep the window ahead busy anyway
+            for k, p in enumerate(range(piece + 1, min(piece + window, last + 1))):
+                if not h.have_piece(p):
+                    h.set_piece_deadline(p, 300 + 150 * k)
         return True
-    for k, p in enumerate(range(piece, min(piece + window, last + 1))):
-        if not h.have_piece(p):
-            h.set_piece_deadline(p, 150 * k)
-    t0 = time.time()
+    if booting():
+        # resuming mid-film: the player reads there before both ends are in
+        h.piece_priority(piece, 7)
+    t0 = checked = time.time()
+    asked = False
     while not h.have_piece(piece):
-        if handle(tid) is None or time.time() - t0 > PIECE_WAIT:
+        now = time.time()
+        if handle(tid) is None or now - t0 > PIECE_WAIT:
             return False
+        if now - checked > 0.5:
+            checked = now
+            if gone():  # the player seeked away: nobody is reading this
+                return False
+        if not asked and not booting():
+            asked = True
+            for k, p in enumerate(range(piece, min(piece + window, last + 1))):
+                if not h.have_piece(p):
+                    h.set_piece_deadline(p, 150 * k)
         time.sleep(0.05)
     return True
 
@@ -313,10 +318,19 @@ class Handler(BaseHTTPRequestHandler):
         path = os.path.join(SAVE, name)
         pos = start
         fd = None
+
+        def gone():
+            # a GET has no body: readable with nothing to read = hung up
+            try:
+                readable, _, _ = select_sockets([self.connection], [], [], 0)
+                return bool(readable) and self.connection.recv(1, socket.MSG_PEEK) == b""
+            except OSError:
+                return True
+
         try:
             while pos <= end:
                 piece = (foff + pos) // plen
-                if not wait_piece(h, piece, tid):
+                if not wait_piece(h, piece, tid, gone):
                     return
                 piece_end = (piece + 1) * plen - foff  # first byte after this piece, file-relative
                 stop = min(end + 1, piece_end, pos + CHUNK)
@@ -352,6 +366,23 @@ def orphan_watch():
 
 
 threading.Thread(target=orphan_watch, daemon=True).start()
+
+
+def ticker():
+    """Ends each stream's start without waiting for someone to ask."""
+    while True:
+        time.sleep(0.2)
+        with lock:
+            items = [(st, torrents.get(tid)) for tid, st in selected.items() if st["boot"]]
+        for st, h in items:
+            try:
+                if h is not None:
+                    end_boot(h, st)
+            except Exception:  # noqa: BLE001 - the torrent went away meanwhile
+                pass
+
+
+threading.Thread(target=ticker, daemon=True).start()
 server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
 server.daemon_threads = True
 print(f"READY {server.server_address[1]}", flush=True)

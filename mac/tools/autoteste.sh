@@ -32,7 +32,7 @@ if [ -n "${PT_SHOTS:-}" ]; then
   (
     seen=0
     while kill -0 $APP 2>/dev/null; do
-      n="$(grep -c '"what" : "shot"' "$REPORT" 2>/dev/null || echo 0)"
+      n="$(grep -c '"what" : "shot"' "$REPORT" 2>/dev/null)"
       if [ "${n:-0}" -gt "$seen" ]; then
         seen="$n"
         read -r WIN NAME <<<"$(python3 -c "

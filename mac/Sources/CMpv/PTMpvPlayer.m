@@ -93,6 +93,8 @@ static void *get_proc(void *ctx, const char *name) {
 @property(nonatomic) mpv_render_context *rc;
 @property(nonatomic, copy) NSString *pendingURL;
 @property(nonatomic) double pendingStart;
+/// pictures handed to the screen so far (for the self-test)
+@property(atomic) NSInteger framesDrawn;
 - (void)loadURL:(NSString *)url start:(double)start;
 @end
 
@@ -188,6 +190,7 @@ static CVReturn on_vsync(CVDisplayLinkRef l, const CVTimeStamp *now, const CVTim
     mpv_render_param params[] = {
         {P_GL_FBO, &target}, {P_FLIP_Y, &flip}, {P_BLOCK_FOR_TARGET, &block}, {P_INVALID, NULL}};
     m_render_render(self.rc, params);
+    self.framesDrawn += 1;  // only ever written here, under drawLock
   } else {
     glClearColor(0, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT);
@@ -363,6 +366,10 @@ static CVReturn on_vsync(CVDisplayLinkRef l, const CVTimeStamp *now, const CVTim
     free(argv);
     return r;
   }
+}
+
+- (NSInteger)framesDrawn {
+  return _videoView.videoLayer.framesDrawn;
 }
 
 - (void)shutdown {

@@ -28,6 +28,9 @@ NS_ASSUME_NONNULL_BEGIN
 - (nullable NSString *)getProperty:(NSString *)name;
 - (int)command:(NSArray<NSString *> *)args;
 
+/// How many pictures were drawn so far (it must keep growing while a film plays).
+@property(nonatomic, readonly) NSInteger framesDrawn;
+
 /// Stop mpv and release the video. Main thread; safe to call twice.
 - (void)shutdown;
 

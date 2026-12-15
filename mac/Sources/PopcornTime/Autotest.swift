@@ -190,10 +190,16 @@ enum Autotest {
         }
         // seek
         let target = min(max(30, p.duration * 0.3), max(0, p.duration - 30))
+        let framesBefore = p.mpv?.framesDrawn ?? -1
+        let asked = Date()
         p.seek(to: target)
         let arrived = await wait(60) { abs(p.time - target) < 3 && p.seekTarget == nil }
-        try? await Task.sleep(for: .seconds(3))
-        mark("seek", ["target": target, "arrived": arrived, "time": p.time, "paused": p.paused, "buffering": p.buffering])
+        // the picture is only there once the clock moves on from the new place
+        let moving = await wait(120) { p.time > target + 2 && !p.buffering }
+        mark("seek", ["target": target, "arrived": arrived, "playingAgain": moving,
+                      "secondsToPicture": (Date().timeIntervalSince(asked) * 10).rounded() / 10,
+                      "time": p.time, "paused": p.paused, "buffering": p.buffering,
+                      "framesDrawnBefore": framesBefore, "framesDrawnAfter": p.mpv?.framesDrawn ?? -1])
         // pause holds the clock
         p.togglePause()
         try? await Task.sleep(for: .seconds(1))
