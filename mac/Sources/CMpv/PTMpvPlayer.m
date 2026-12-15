@@ -23,7 +23,16 @@ typedef struct {
   int h;
   int internal_format;
 } mpv_opengl_fbo;
-enum { P_INVALID = 0, P_API_TYPE = 1, P_GL_INIT = 2, P_GL_FBO = 3, P_FLIP_Y = 4, P_BLOCK_FOR_TARGET = 12 };
+enum {
+  P_INVALID = 0,
+  P_API_TYPE = 1,
+  P_GL_INIT = 2,
+  P_GL_FBO = 3,
+  P_FLIP_Y = 4,
+  P_BLOCK_FOR_TARGET = 12,
+  P_SKIP_RENDERING = 13
+};
+enum { UPDATE_FRAME = 1 };  // mpv_render_update_flag
 
 static mpv_handle *(*m_create)(void);
 static int (*m_set_option_string)(mpv_handle *, const char *, const char *);
@@ -95,6 +104,10 @@ static void *get_proc(void *ctx, const char *name) {
 @property(nonatomic) double pendingStart;
 /// pictures handed to the screen so far (for the self-test)
 @property(atomic) NSInteger framesDrawn;
+/// pictures mpv was told to skip because nothing of the window is on screen
+@property(atomic) NSInteger framesSkipped;
+@property(nonatomic) CGLContextObj glContext;
+@property(nonatomic) BOOL drew;
 - (void)loadURL:(NSString *)url start:(double)start;
 @end
 
@@ -127,7 +140,24 @@ static CVReturn on_vsync(CVDisplayLinkRef l, const CVTimeStamp *now, const CVTim
 // the render queue and the main thread (resize) can both ask for a frame
 - (void)display {
   [self.drawLock lock];
+  self.drew = NO;
   [super display];
+  if (!self.drew && self.rc && self.glContext) {
+    // The window is covered, minimised or on another Space: Core Animation
+    // did not ask for a picture. mpv must still hear that this frame is
+    // done with, or its clock waits for a draw that never comes: the film
+    // crawls and the sound runs ahead of it (measured: 3.6 s of film in 6 s,
+    // sound 2 s ahead).
+    CGLLockContext(self.glContext);
+    CGLSetCurrentContext(self.glContext);
+    if (m_render_update(self.rc) & UPDATE_FRAME) {
+      int skip = 1;
+      mpv_render_param params[] = {{P_SKIP_RENDERING, &skip}, {P_INVALID, NULL}};
+      m_render_render(self.rc, params);
+      self.framesSkipped += 1;
+    }
+    CGLUnlockContext(self.glContext);
+  }
   [self.drawLock unlock];
 }
 
@@ -146,6 +176,7 @@ static CVReturn on_vsync(CVDisplayLinkRef l, const CVTimeStamp *now, const CVTim
 
 - (CGLContextObj)copyCGLContextForPixelFormat:(CGLPixelFormatObj)pf {
   CGLContextObj ctx = [super copyCGLContextForPixelFormat:pf];
+  self.glContext = ctx;
   CGLSetCurrentContext(ctx);
   if (!self.rc && self.mpv) {
     mpv_opengl_init_params gl = {get_proc, NULL};
@@ -190,6 +221,7 @@ static CVReturn on_vsync(CVDisplayLinkRef l, const CVTimeStamp *now, const CVTim
     mpv_render_param params[] = {
         {P_GL_FBO, &target}, {P_FLIP_Y, &flip}, {P_BLOCK_FOR_TARGET, &block}, {P_INVALID, NULL}};
     m_render_render(self.rc, params);
+    self.drew = YES;
     self.framesDrawn += 1;  // only ever written here, under drawLock
   } else {
     glClearColor(0, 0, 0, 1);
@@ -370,6 +402,10 @@ static CVReturn on_vsync(CVDisplayLinkRef l, const CVTimeStamp *now, const CVTim
 
 - (NSInteger)framesDrawn {
   return _videoView.videoLayer.framesDrawn;
+}
+
+- (NSInteger)framesSkipped {
+  return _videoView.videoLayer.framesSkipped;
 }
 
 - (void)shutdown {

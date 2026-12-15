@@ -31,6 +31,10 @@ NS_ASSUME_NONNULL_BEGIN
 /// How many pictures were drawn so far (it must keep growing while a film plays).
 @property(nonatomic, readonly) NSInteger framesDrawn;
 
+/// How many pictures were let go undrawn because the window was not on screen
+/// (the film keeps its pace all the same).
+@property(nonatomic, readonly) NSInteger framesSkipped;
+
 /// Stop mpv and release the video. Main thread; safe to call twice.
 - (void)shutdown;
 
