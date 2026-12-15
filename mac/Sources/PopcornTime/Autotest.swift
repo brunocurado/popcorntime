@@ -146,10 +146,12 @@ enum Autotest {
         p.nudge(0.5)
         p.nudge(0.5)
         p.seek(to: 70)
-        let there = await wait(60) { p.time >= 73 && !p.buffering }
+        // enough film ahead on disk for the second visit to have something to play
+        let there = await wait(60) { p.time >= 73 && !p.buffering && p.cacheSeconds >= 15 }
         let torrent = p.info?.key ?? ""
         let total = p.status?.totalBytes ?? 0
-        mark("leaving", ["reached": there, "at": p.time, "mb": mb(p.status?.progressBytes), "of_mb": mb(total), "subtitle": p.subId, "nudge": p.offset])
+        mark("leaving", ["reached": there, "at": p.time, "ahead_s": p.cacheSeconds, "mb": mb(p.status?.progressBytes), "of_mb": mb(total),
+                         "subtitle": p.subId, "nudge": p.offset])
         app.closePlayer()
         let kept = await wait(15) { app.cache.kept?.contains { $0.id == torrent && $0.onDisk > 0 } == true }
         app.library.flush()
