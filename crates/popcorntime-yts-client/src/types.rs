@@ -189,7 +189,7 @@ pub struct YtsParentalGuidesData {
 }
 
 // ---------------------------------------------------------------------------
-// Request params (Tauri-facing)
+// Request params (what the app sends)
 // ---------------------------------------------------------------------------
 
 /// `list_movies` query params. Names mirror the API docs; `sort_by` is the

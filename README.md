@@ -1,5 +1,5 @@
 <div align="center">
-   <img align="center" width="128px" src="crates/popcorntime-tauri/icons/release/128x128@2x.png" />
+   <img align="center" width="128px" src="resources/app-icon-release.png" />
 	<h1 align="center"><b>Popcorn Time™</b></h1>
 	<p align="center">
 		Watch Movies, TV Shows and more...
@@ -12,14 +12,12 @@
 
 ![popcorntime](/resources/screenshot.jpg)
 
-[![Test TS][b-tt]][l-tt] [![Test Rust][b-tr]][l-tr]
+[![Test Rust][b-tr]][l-tr]
 <br/>
 [![Discord][b-ds]][l-ds] [![X][b-x]][l-x] [![FB][b-fb]][l-fb] [![DEEPWIKI][b-dw]][l-dw]
 
 </div>
 
-[b-tt]: https://github.com/popcorntime/popcorntime/actions/workflows/test-ts.yaml/badge.svg?branch=dev
-[l-tt]: https://github.com/popcorntime/popcorntime/actions/workflows/test-ts.yaml
 [b-tr]: https://github.com/popcorntime/popcorntime/actions/workflows/test-rust.yaml/badge.svg?branch=dev
 [l-tr]: https://github.com/popcorntime/popcorntime/actions/workflows/test-rust.yaml
 [b-fb]: https://img.shields.io/badge/Facebook-blue?logo=facebook&logoColor=white
@@ -55,7 +53,7 @@ Popcorn Time is different:
 
 ## Tech
 
-Popcorn Time is a [Tauri](https://tauri.app/)-based application. Its UI is written in [React](https://react.dev/) using [TypeScript](https://www.typescriptlang.org) and its backend is written in [Rust](https://www.rust-lang.org/).
+This fork (branch `nativo-swiftui`) is a native macOS application: the interface is written in [SwiftUI](https://developer.apple.com/swiftui/) with Liquid Glass, the video is played by [mpv](https://mpv.io), and the engine (torrents, sources, subtitles) is written in [Rust](https://www.rust-lang.org/) and runs as a helper process. The screenshot above is of the former [Tauri](https://tauri.app/)/React app, which lives on in the `feat/mpv-player` branch.
 
 ## Bugs and Feature Requests
 

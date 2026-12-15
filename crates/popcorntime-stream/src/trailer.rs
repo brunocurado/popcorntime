@@ -1,8 +1,8 @@
 //! YouTube trailers inside the app.
 //!
-//! YouTube refuses embeds without an http(s) Referer ("Error 153"), and the
-//! WebView's own origin is `tauri://localhost`. So a one-line page with the
-//! embed is served from 127.0.0.1 and the dialog iframes that page.
+//! YouTube refuses embeds without an http(s) Referer ("Error 153"), and a
+//! web view inside an app has none. So a one-line page with the embed is
+//! served from 127.0.0.1 and the app's web view opens that page.
 
 use anyhow::{Context, Result};
 

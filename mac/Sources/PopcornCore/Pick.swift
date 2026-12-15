@@ -1,7 +1,7 @@
 import Foundation
 
 // "Play automático": rank every torrent known for a title and pick the one
-// most likely to start fast and play well. Ported from the web app's pick.ts
+// most likely to start fast and play well. Ported from the former web app's pick.ts
 // with the same numbers, so the choices don't change with the new interface.
 
 public struct Candidate: Hashable, Sendable {

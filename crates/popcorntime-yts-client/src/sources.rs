@@ -796,7 +796,11 @@ mod tests {
     .await;
     assert_eq!(got.len(), 1);
     assert_eq!(got[0].0, "fast");
-    assert!(t0.elapsed() < Duration::from_millis(900), "{:?}", t0.elapsed());
+    assert!(
+      t0.elapsed() < Duration::from_millis(900),
+      "{:?}",
+      t0.elapsed()
+    );
   }
 
   #[tokio::test]

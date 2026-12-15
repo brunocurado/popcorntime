@@ -10,23 +10,23 @@
 
 use anyhow::{Context, Result};
 use axum::{
+  Router,
   body::Bytes,
   extract::{Path, State},
   http::{HeaderMap, StatusCode},
   response::{IntoResponse, Response},
   routing::post,
-  Router,
 };
 use popcorntime_stream::{
+  FileHint, StreamEngine,
   opensubtitles::{
     Credentials, KeychainStore, MemoryStore, OpenSubtitles, Query, SecretStore, TRACK_SCHEME,
   },
-  subtitles::{SubtitleTrack, PREFERRED_LANGS},
+  subtitles::{PREFERRED_LANGS, SubtitleTrack},
   translate::TranslationJob,
-  FileHint, StreamEngine,
 };
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
 use std::{
   path::PathBuf,
   sync::{Arc, Mutex},
@@ -325,7 +325,7 @@ async fn dispatch(app: &App, cmd: &str, a: Value) -> Result<Value> {
       out(fetch_any_vtt(app, &a.url).await?)
     }
     "subtitle_sync" => {
-      use popcorntime_stream::subsync::{sync, Span};
+      use popcorntime_stream::subsync::{Span, sync};
       let a: SyncArgs = arg(a)?;
       let spans: Vec<Span> = a
         .cues
@@ -397,7 +397,10 @@ async fn dispatch(app: &App, cmd: &str, a: Value) -> Result<Value> {
 
 /// Commands whose arguments may carry a secret: never logged.
 fn quiet(cmd: &str) -> bool {
-  matches!(cmd, "stream_status" | "subtitle_translate_progress" | "ping")
+  matches!(
+    cmd,
+    "stream_status" | "subtitle_translate_progress" | "ping"
+  )
 }
 
 async fn rpc(
@@ -462,7 +465,7 @@ fn random_token() -> String {
 }
 
 fn init_logs(dir: Option<&PathBuf>) -> Option<tracing_appender::non_blocking::WorkerGuard> {
-  use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, EnvFilter};
+  use tracing_subscriber::{EnvFilter, fmt, layer::SubscriberExt, util::SubscriberInitExt};
   let filter = || EnvFilter::try_from_env("LOG_LEVEL").unwrap_or_else(|_| EnvFilter::new("info"));
   match dir {
     Some(dir) => {
@@ -477,7 +480,12 @@ fn init_logs(dir: Option<&PathBuf>) -> Option<tracing_appender::non_blocking::Wo
       let (writer, guard) = tracing_appender::non_blocking(appender);
       tracing_subscriber::registry()
         .with(filter())
-        .with(fmt::layer().with_ansi(false).with_target(false).with_writer(writer))
+        .with(
+          fmt::layer()
+            .with_ansi(false)
+            .with_target(false)
+            .with_writer(writer),
+        )
         .init();
       Some(guard)
     }

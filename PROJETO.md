@@ -6,7 +6,7 @@ App de Mac para ver filmes e séries por streaming de torrents, sem biblioteca e
 ## Estado (15-Dez-2026)
 - **Decisão do Bruno (15-Dez):** sair do Tauri para app nativa SwiftUI com Liquid Glass (guia `~/projects/liquid-glass-macos-guide.md`); marcar vistos à mão e favoritos; fonte que seca a meio → continuar noutra.
 - **App nova:** `mac/` (SwiftUI) + `crates/popcorntime-engine` (o motor Rust atrás de uma porta local). Branch `nativo-swiftui`. Pacote: `mac/dist/Popcorn Time.app` (28 MB, bundle id `app.popcorntime.mac`), feito por `mac/build.sh`.
-- **App antiga (Tauri):** retirada a 15-Dez por ordem do Bruno («Gosto da app nova, podes remover a antiga»). A app e os dados dela (logs, cache, localStorage com a biblioteca antiga, já importada: 14 progressos, 1 em Ver depois) foram para o Lixo, não apagados. O código Tauri (`apps/desktop`, `crates/popcorntime-tauri`) continua no repositório, intocado: retirá-lo é decisão à parte.
+- **App antiga (Tauri):** retirada a 15-Dez por ordem do Bruno. A app instalada e os dados dela foram para o Lixo (a biblioteca já estava importada: 14 progressos, 1 em Ver depois). O código saiu do branch `nativo-swiftui` no mesmo dia: `apps/`, `packages/`, os crates `popcorntime-tauri`, `-tauri-splash`, `-session`, `-settings`, `-error` e `-graphql-client` (só o Tauri os usava), as ferramentas de JS (pnpm, turbo, biome), os workflows de TS/Storybook/publicação e `scripts/`. Continua inteiro no branch `feat/mpv-player` (local e no GitHub).
 - Xcode não foi preciso: as Command Line Tools (Swift 6.4.4) compilam SwiftUI e `glassEffect`. Só falta o macro `@State`; a app usa `@Local` (`mac/Sources/PopcornTime/Support.swift`), que faz o mesmo.
 
 ## Como está feita a app nova
@@ -57,7 +57,7 @@ Teste de reprodução na app empacotada (Sintel, `mac/tools/autoteste.sh play`, 
 2. **Fonte que seca a meio** (pedido do Bruno, 15-Dez): a regra (`StreamWatch`) passa nos testes e a troca para outra fonte no mesmo segundo está escrita; falta um teste ao vivo.
 3. **Continuar por cima do que já desceu** (pedido do Bruno, 15-Dez): só é possível com outro torrent que tenha o mesmo ficheiro byte a byte. Medido a 15-Dez em 8 episódios (484 fontes): a fonte do topo tinha uma gémea (mesmo nome de ficheiro e mesmo tamanho, outro hash) em 0 de 8; em toda a lista, 4 pares. A medida conta por baixo: metade das fontes não diz o nome do ficheiro antes de se ir buscar o torrent, e o tamanho vem arredondado. Não construído; decidir com o Bruno. O que já existe: voltar a pedir peers ao mesmo torrent (aí aproveita tudo).
 4. Esperas de 5 a 9 s depois do arranque (ver «Não resolvido» acima).
-5. Instalada a 15-Dez em `/Applications/Popcorn Time.app` (versão `c013021`) e validada pelo Bruno; a antiga saiu. Por decidir: retirar o código Tauri do repositório.
+5. Instalada a 15-Dez em `/Applications/Popcorn Time.app` (versão `c013021`) e validada pelo Bruno; a antiga e o código dela saíram. Ficaram por rever, por serem documentos da comunidade do projeto de origem: `CONTRIBUTING.md` (ainda fala de `pnpm translate`) e a captura do `README.md` (é da app antiga).
 6. Push do branch para o fork (`origin`).
 
 ## Limites
