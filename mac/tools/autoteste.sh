@@ -2,6 +2,7 @@
 # Run the app's self-test without touching the real library or the screen's front:
 #   tools/autoteste.sh ui   [none|movie|series|marks]   [segundos-em-espera]
 #   tools/autoteste.sh play <magnet> <imdb> [segundos-em-espera]
+#   tools/autoteste.sh episode <imdb> <série> <temporada> <episódio> [segundos-a-ver]   (um episódio real, sem legendas da internet)
 # Data goes to a scratch folder that is removed at the end. Prints the report
 # (JSON) and, when a hold is asked, captures the window half-way to
 # $PT_SHOT (default: <scratch>/janela.png, copied to ./capturas/ when CAPTURAS=1).
@@ -20,6 +21,8 @@ export PT_DATA_DIR="$SCRATCH/dados" PT_BG=1 PT_MUTE=1 PT_REPORT="$REPORT" PT_AUT
 if [ "$scenario" = "play" ]; then
   export PT_MAGNET="$2" PT_IMDB="${3:-tt0000000}" PT_HOLD="${4:-0}" PT_SUB_FILE=1
   [ -n "${PT_TITLE:-}" ] && export PT_TITLE
+elif [ "$scenario" = "episode" ]; then
+  export PT_IMDB="$2" PT_TITLE="$3" PT_SEASON="$4" PT_EPISODE="$5" PT_HOLD="${6:-0}" PT_NO_SUBS=1 PT_NO_KEYCHAIN=1
 else
   export PT_OPEN="${2:-none}" PT_HOLD="${3:-0}"
 fi

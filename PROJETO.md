@@ -84,12 +84,32 @@ Primeira noite com registo próprio (`app.2026-12-15.log`), Westworld S02E03:
 - **Aviso do motor de reserva** por baixo da barra, com o comando e botão de copiar.
 - **Prateleira «Episódios novos»** nas séries: o que saiu desde a última vez que se viu cada série seguida (favoritos, Ver depois, vistas nos últimos 120 dias). Pôr uma série antiga em dia não traz nada para aqui.
 
+## Medido depois de instalar (15-Dez, 19:55–20:05, linha livre, app do Bruno fechada)
+`mac/tools/autoteste.sh episode tt0475784 Westworld 2 3 <segundos>`: o mesmo episódio que tinha levado 70,6 s, escolhido como um clique o escolhe, em fundo e com dados de teste. Tempos contados desde o clique (a procura de fontes leva ~4 s deles).
+
+| Fonte | Peças | Ficheiro aberto (s) | MB até abrir |
+|---|---|---|---|
+| 1.ª escolha agora: pack da temporada, mp4 (59 seeds) | 8 MB | 39,6 · 20,5 · 12,0 | 14–16 |
+| 2.ª: torrent só do episódio, mkv (43 seeds) | 8 MB | 13,7 · 14,6 | 7,6 |
+| 3.ª: torrent só do episódio, mkv (26 seeds) | 16 MB | 15,7 | 25,1 |
+| antes (pack da série inteira, 186 seeds) | 32 MB | 70,6 (uma noite real) | 76 |
+
+- O pack da série inteira já não é escolhido. A imagem move-se ~1,3 s depois de o ficheiro abrir.
+- Visto durante 60 s na 1.ª escolha: 0 paragens, 286 s adiantados no fim. Durante 20 s na 2.ª: 1 paragem de 1,5 s.
+- Os torrents de episódio único também têm peças de 8 e 16 MB (não 1–2 MB como se supunha): o que os faz abrir mais depressa é o ficheiro começar no início de uma peça e o mkv pedir pouco do fim. Com 2–3 amostras por fonte a diferença para o pack da temporada não chega para mexer outra vez nas penalizações.
+
 ## Por fazer / por provar
-1. **Instalar** a versão com tudo isto (a app estava aberta com o episódio 3): `mac/build.sh --install` com a app fechada. A instalada é a `5a97a43`; a anterior a essa está em `mac/dist/anterior/`.
-2. **Confirmar num torrent real** as esperas a meio do filme (`tools/auditoria/arranque_motor.py 3`, com a linha livre) e ler o `app.<data>.log` da próxima noite: tempo até abrir (`file-open after_s`) contra `piece_kb`.
-3. **O Bruno ver:** o fundo novo dos filmes, a lista sem cinema indiano, a prateleira de episódios novos quando houver algum, o vidro sobre o filme e as legendas.
-4. **Peças grandes:** quando só há packs vivos o arranque continua lento (duas peças inteiras). Ideia por medir: servir os blocos já chegados de uma peça ainda por verificar.
-5. Push do branch para o fork (`origin`): há commits locais por enviar.
+1. **Push do branch para o fork** (`origin`, `nativo-swiftui`): nunca foi enviado. Precisa do «avança» do Bruno.
+2. **Arranque de 12 a 40 s com peças de 8–16 MB:** é o tempo de chegarem uma ou duas peças inteiras. Ideia por medir: servir os blocos já chegados de uma peça ainda por verificar (`get_download_queue()` no `ltstream.py`). Mexe na parte mais delicada; não foi feita.
+3. **Por provar em uso real** (só passaram no enxame local, `tools/auditoria/prova_app.py all`): troca de fonte quando os seeds secam; retoma a partir do disco num episódio de 1 GB; a prateleira «Episódios novos» com um episódio verdadeiro.
+4. **Esperas a meio do filme (5–9 s):** nas medições de hoje não apareceram (ver acima), mas foram minutos, não um filme inteiro. Ler `~/Library/Logs/app.popcorntime.mac/app.<data>.log`.
+5. **O Bruno ver:** o fundo novo dos filmes, a lista sem cinema indiano, o vidro sobre o filme e as legendas.
+
+## Como retomar sem contexto
+- Compilar e instalar: `mac/build.sh --install` (com a app fechada). Instalada: `db810a3`; a anterior (`5a97a43`) está em `mac/dist/anterior/`.
+- Testes: `cd mac && swift test`; `cargo test --workspace`; `tools/auditoria/prova_cache.py`; `tools/auditoria/prova_app.py all` (enxame local, sem internet).
+- Um episódio real em fundo: `mac/tools/autoteste.sh episode <imdb> <série> <t> <e> <segundos>` (`PT_SOURCE=2` começa na 2.ª escolha). Não correr com a app do Bruno a fazer stream.
+- Registos da app: `~/Library/Logs/app.popcorntime.mac/app.<data>.log` (uma linha por acontecimento: `play`, `stream … piece_kb`, `file-open after_s`, `leave-source`, `fetch-ahead`, `cache-tidy`) e `motor.<data>.log`.
 
 ## Limites
 - Um separador por catálogo: Filmes e Séries. Sem contas, onboarding nem região.

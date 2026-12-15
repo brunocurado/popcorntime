@@ -38,6 +38,7 @@ enum Autotest {
             case "dead": await dead()
             case "next": await next()
             case "settings": await settings()
+            case "episode": await episode()
             default: report["error"] = "unknown scenario \(scenario)"
             }
             finish()
@@ -364,6 +365,59 @@ enum Autotest {
         default: break
         }
         await hold()
+    }
+
+    /// A real episode, picked the way a click picks it: which source won, how
+    /// big its pieces are, how long until the file opens and the picture
+    /// moves, and how long playback stood still while watched for PT_HOLD s.
+    static func episode() async {
+        let app = appModel
+        guard let imdb = env["PT_IMDB"], let s = Int(env["PT_SEASON"] ?? ""), let e = Int(env["PT_EPISODE"] ?? "") else {
+            report["error"] = "PT_IMDB / PT_SEASON / PT_EPISODE missing"
+            return
+        }
+        let asked = Date()
+        var request: PlayRequest
+        do {
+            request = try await app.request(show: SeriesSummary(id: imdb, name: env["PT_TITLE"] ?? ""), episode: Episode(season: s, episode: e))
+        } catch {
+            report["error"] = error.localizedDescription
+            return
+        }
+        // PT_SOURCE=2: start from the second pick (to compare sources of the same episode)
+        if let n = Int(env["PT_SOURCE"] ?? ""), n > 1, request.sources.count >= n { request.sources.removeFirst(n - 1) }
+        mark("picked", ["after_s": since(asked), "sources": request.sources.map(\.label), "files": request.sources.map { $0.hint?.fileName ?? "(o torrent é o episódio)" }])
+        app.play(request)
+        guard let p = app.player else { report["error"] = "no player"; return }
+        _ = await wait(120) { p.info != nil || p.error != nil }
+        mark("stream", ["ok": p.info != nil, "after_s": since(asked), "error": p.error ?? "", "file": p.info?.fileName ?? "",
+                        "mb": mb(p.info?.fileSize), "piece_kb": ((p.info?.pieceBytes ?? 0) / 1024).rounded(), "engine": p.info?.engine ?? ""])
+        guard p.info != nil else { return }
+        _ = await wait(240) { p.fileLoaded || p.error != nil }
+        mark("file open", ["ok": p.fileLoaded, "after_s": since(asked), "error": p.error ?? "", "mb_in": mb(p.status?.progressBytes),
+                           "peers": p.status?.peers ?? -1, "source": (p.current?.label ?? ""), "note": p.switchNote ?? ""])
+        guard p.fileLoaded else { return }
+        let from = p.time
+        let moving = await wait(120) { p.started && p.time > from + 1 && !p.buffering }
+        mark("picture moving", ["ok": moving, "after_s": since(asked), "mbps": p.status?.downloadMbps ?? -1])
+        guard moving else { return }
+        // watched: how long it stood still
+        let watch = Double(env["PT_HOLD"] ?? "") ?? 0
+        let began = Date(), t0 = p.time
+        var still = 0.0, longest = 0.0, run = 0.0, stops = 0, last = p.time
+        while Date().timeIntervalSince(began) < watch {
+            try? await Task.sleep(for: .milliseconds(500))
+            if p.time - last < 0.1 {
+                if run == 0 { stops += 1 }
+                run += 0.5; still += 0.5; longest = max(longest, run)
+            } else { run = 0 }
+            last = p.time
+        }
+        mark("watched", ["for_s": watch, "advanced_s": p.time - t0, "still_s": still, "longest_still_s": longest, "stops": stops,
+                         "mb_in": mb(p.status?.progressBytes), "peers": p.status?.peers ?? -1, "ahead_s": p.cacheSeconds,
+                         "source": (p.current?.label ?? ""), "note": p.switchNote ?? ""])
+        app.closePlayer()
+        try? await Task.sleep(for: .seconds(2))
     }
 
     static func play() async {
