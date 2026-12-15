@@ -4632,6 +4632,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "popcorntime-engine"
+version = "0.0.1"
+dependencies = [
+ "anyhow",
+ "axum 0.8.9",
+ "popcorntime-stream",
+ "popcorntime-yts-client",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-appender",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "popcorntime-error"
 version = "0.0.1"
 dependencies = [

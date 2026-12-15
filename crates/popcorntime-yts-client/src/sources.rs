@@ -592,6 +592,51 @@ pub fn episode_tag(season: u32, episode: u32) -> String {
   format!("S{season:02}E{episode:02}")
 }
 
+/// Once at least one source has brought torrents, the slow ones get this long
+/// (from the start) before the answer goes out without them. A source having a
+/// bad day used to hold Play for its whole 12 s timeout.
+pub const SOFT_DEADLINE: Duration = Duration::from_millis(2500);
+
+type SourceFuture<'a> =
+  std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<ExtraTorrent>>> + Send + 'a>>;
+
+/// Run the sources together. Returns when all answered, or at `soft` when
+/// something playable is already in; with nothing in hand it keeps waiting.
+pub async fn gather_with<'a>(
+  tasks: Vec<(&'static str, SourceFuture<'a>)>,
+  soft: Duration,
+) -> Vec<(&'static str, Result<Vec<ExtraTorrent>>)> {
+  use futures_util::stream::{FuturesUnordered, StreamExt};
+  let started = tokio::time::Instant::now();
+  let mut pending: FuturesUnordered<_> = tasks
+    .into_iter()
+    .map(|(name, f)| async move { (name, f.await) })
+    .collect();
+  let mut done = Vec::new();
+  let mut have = false;
+  while !pending.is_empty() {
+    let next = if have {
+      let left = soft.saturating_sub(started.elapsed());
+      match tokio::time::timeout(left, pending.next()).await {
+        Ok(n) => n,
+        Err(_) => {
+          tracing::info!(
+            waiting = pending.len(),
+            "sources: answering without the slow ones"
+          );
+          break;
+        }
+      }
+    } else {
+      pending.next().await
+    };
+    let Some((name, r)) = next else { break };
+    have |= matches!(&r, Ok(v) if !v.is_empty());
+    done.push((name, r));
+  }
+  done
+}
+
 fn merge(results: Vec<(&str, Result<Vec<ExtraTorrent>>)>) -> Vec<ExtraTorrent> {
   let mut all = Vec::new();
   for (name, r) in results {
@@ -646,20 +691,18 @@ pub async fn extra_sources(
       None => Ok(Vec::new()),
     }
   };
-  let (a, b, c, d, e) = tokio::join!(
-    torrentio_movie(imdb),
-    apibay_movie(imdb),
-    kat,
-    knaben,
-    torrentz
-  );
-  Ok(merge(vec![
-    ("torrentio", a),
-    ("apibay", b),
-    ("kat", filtered(c)),
-    ("knaben", filtered(d)),
-    ("torrentz", filtered(e)),
-  ]))
+  let found = gather_with(
+    vec![
+      ("torrentio", Box::pin(torrentio_movie(imdb))),
+      ("apibay", Box::pin(apibay_movie(imdb))),
+      ("kat", Box::pin(async { filtered(kat.await) })),
+      ("knaben", Box::pin(async { filtered(knaben.await) })),
+      ("torrentz", Box::pin(async { filtered(torrentz.await) })),
+    ],
+    SOFT_DEADLINE,
+  )
+  .await;
+  Ok(merge(found))
 }
 
 /// Torrents for one episode: Torrentio (with pack file hints) plus the text
@@ -701,23 +744,81 @@ pub async fn episode_sources(
       Ok(Vec::new())
     }
   };
-  let (a, b, c, d) = tokio::join!(
-    torrentio_episode(imdb, season, episode),
-    kat,
-    knaben,
-    torrentz
-  );
-  Ok(merge(vec![
-    ("torrentio", a),
-    ("kat", keep(b)),
-    ("knaben", keep(c)),
-    ("torrentz", keep(d)),
-  ]))
+  let found = gather_with(
+    vec![
+      (
+        "torrentio",
+        Box::pin(torrentio_episode(imdb, season, episode)),
+      ),
+      ("kat", Box::pin(async { keep(kat.await) })),
+      ("knaben", Box::pin(async { keep(knaben.await) })),
+      ("torrentz", Box::pin(async { keep(torrentz.await) })),
+    ],
+    SOFT_DEADLINE,
+  )
+  .await;
+  Ok(merge(found))
 }
 
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  fn one(hash_tail: &str) -> ExtraTorrent {
+    ExtraTorrent {
+      source: "t".into(),
+      title: "t".into(),
+      hash: format!("{:0>40}", hash_tail),
+      quality: String::new(),
+      seeds: 1,
+      size: String::new(),
+      file_idx: None,
+      file_name: None,
+    }
+  }
+
+  #[tokio::test]
+  async fn a_slow_source_no_longer_holds_the_fast_ones() {
+    let t0 = std::time::Instant::now();
+    let got = gather_with(
+      vec![
+        ("fast", Box::pin(async { Ok(vec![one("a")]) })),
+        (
+          "slow",
+          Box::pin(async {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            Ok(vec![one("b")])
+          }),
+        ),
+      ],
+      Duration::from_millis(100),
+    )
+    .await;
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].0, "fast");
+    assert!(t0.elapsed() < Duration::from_millis(900), "{:?}", t0.elapsed());
+  }
+
+  #[tokio::test]
+  async fn with_nothing_in_hand_it_waits_for_the_slow_source() {
+    let got = gather_with(
+      vec![
+        ("empty", Box::pin(async { Ok(Vec::new()) })),
+        ("failed", Box::pin(async { anyhow::bail!("down") })),
+        (
+          "slow",
+          Box::pin(async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            Ok(vec![one("b")])
+          }),
+        ),
+      ],
+      Duration::from_millis(50),
+    )
+    .await;
+    assert_eq!(got.len(), 3);
+    assert_eq!(merge(got).len(), 1);
+  }
 
   #[test]
   fn imdb_normalisation() {

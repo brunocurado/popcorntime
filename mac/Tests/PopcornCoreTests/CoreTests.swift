@@ -1,0 +1,249 @@
+import Foundation
+import Testing
+@testable import PopcornCore
+
+// MARK: - pick (ported from the web app's pick.test.ts: same cases, same answers)
+
+private func c(_ hash: String = UUID().uuidString, title: String = "Movie 2020 1080p WEB x264", quality: String = "1080p",
+               seeds: Int = 50, size: String = "2.1 GB", source: String = "Torrentio · 1337x",
+               fileIdx: Int? = nil, fileName: String? = nil) -> Candidate {
+    Candidate(hash: hash, title: title, quality: quality, seeds: seeds, size: size, source: source, fileIdx: fileIdx, fileName: fileName)
+}
+
+@Suite struct PickTests {
+    @Test func readsTheUnitsTheSourcesPrint() {
+        #expect(abs(Pick.parseSize("1.85 GB")! - 1.85 * 1_073_741_824) < 1)
+        #expect(Pick.parseSize("700 MB") == Double(700 * 1_048_576))
+        #expect(abs(Pick.parseSize("5,6 GiB")! - 5.6 * 1_073_741_824) < 1)
+        #expect(Pick.parseSize("?") == nil)
+    }
+
+    @Test func neverAutoPicksCamsRemuxes3DHugeFilesOrDeadTorrents() {
+        #expect(Pick.score(c(title: "Movie 2020 HDCAM x264")) == nil)
+        #expect(Pick.score(c(title: "Movie 2020 1080p BluRay REMUX AVC")) == nil)
+        #expect(Pick.score(c(title: "Movie 3D", quality: "3D")) == nil)
+        #expect(Pick.score(c(size: "35.09 GB")) == nil)
+        #expect(Pick.score(c(seeds: 0)) == nil)
+    }
+
+    @Test func prefersAHealthy1080pOverAHugeSeeded4KAndDolbyVisionOnly() {
+        let best = Pick.best([
+            c("a", title: "Movie 2160p WEB HEVC", quality: "4k", seeds: 400, size: "7.9 GB"),
+            c("b", title: "Movie 1080p WEB DV HEVC", seeds: 300),
+            c("c", title: "Movie 1080p WEB x264", seeds: 120),
+            c("d", title: "Movie 720p WEB x264", quality: "720p", seeds: 150),
+        ])
+        #expect(best?.hash == "c")
+    }
+
+    @Test func givesYtsTheEdgeAtSimilarHealth() {
+        let best = Pick.best([
+            c("x", seeds: 90, source: "Torrentio · RARBG"),
+            c("y", title: "Movie 1080p bluray x264", seeds: 80, source: "YTS"),
+        ])
+        #expect(best?.hash == "y")
+    }
+
+    @Test func forEpisodesKeepsOnlyFilesThatAreThatEpisode() {
+        let ranked = Pick.rank([
+            c("pack-nohint", title: "Show S01 1080p", seeds: 500),
+            c("pack-hint", title: "Show S01 1080p", seeds: 200, fileIdx: 1, fileName: "Show.S01E02.1080p.mkv"),
+            c("single", title: "Show S01E02 1080p WEB x264", seeds: 100),
+            c("other", title: "Show S01E20 1080p WEB x264", seeds: 900),
+        ], episode: EpisodeRef(season: 1, episode: 2)).map(\.hash)
+        #expect(!ranked.contains("pack-nohint"))
+        #expect(!ranked.contains("other"))
+        #expect(ranked.first == "pack-hint")
+    }
+
+    @Test func forAnEpisodePrefersASmallFileOverABigOneWithMoreSeeds() {
+        let best = Pick.best([
+            c("big", title: "MobLand S02E01 1080p WEB H264-POKE", seeds: 300, size: "3.67 GB"),
+            c("small", title: "MobLand S02E01 1080p WEB x265-ELiTE", seeds: 80, size: "612 MB"),
+            c("tiny-dead", title: "MobLand S02E01 720p x264", seeds: 1, size: "450 MB"),
+        ], episode: EpisodeRef(season: 2, episode: 1))
+        #expect(best?.hash == "small")
+    }
+
+    @Test func returnsNothingWhenNothingQualifies() {
+        #expect(Pick.best([c(seeds: 0)]) == nil)
+    }
+
+    @Test func trustsTheTrackersOverStalePublishedSeeds() async {
+        let list = [
+            c("stale", title: "Westworld S01E02 1080p x265", seeds: 368, size: "900 MB"),
+            c("alive", title: "Westworld S01E02 1080p x265", seeds: 40, size: "900 MB"),
+            c("dead", title: "Westworld S01E02 720p x264", seeds: 90, size: "700 MB"),
+        ]
+        let ranked = await Pick.rankLive(list, episode: EpisodeRef(season: 1, episode: 2)) { hashes in
+            #expect(hashes.sorted() == ["alive", "dead", "stale"])
+            return [
+                TorrentHealth(hash: "stale", seeds: 4, leechers: 1, trackers: 3),
+                TorrentHealth(hash: "alive", seeds: 210, leechers: 120, trackers: 5),
+                TorrentHealth(hash: "dead", seeds: 0, leechers: 6, trackers: 4),
+            ]
+        }
+        #expect(ranked.map(\.hash) == ["alive", "stale"])
+        #expect(ranked.first?.seeds == 210)
+        #expect(ranked.first?.leechers == 120)
+        #expect(ranked.first?.live == true)
+    }
+
+    @Test func keepsThePublishedOrderWhenTheTrackersDoNotAnswerInTime() async {
+        let list = [c("a", title: "X 1080p", seeds: 50, size: "1 GB"), c("b", title: "X 1080p", seeds: 10, size: "1 GB")]
+        let ranked = await Pick.rankLive(list, timeout: 0.05) { _ in
+            try await Task.sleep(for: .seconds(30))
+            return []
+        }
+        #expect(ranked.map(\.hash) == ["a", "b"])
+        #expect(ranked.first?.live == false)
+    }
+
+    @Test func buildsUpToThreeSourcesWithTheEpisodeInTheHint() async {
+        let ranked = (1...5).map { c("h\($0)", title: "Show S01E02 1080p", seeds: 10 * $0, size: "900 MB") }
+        let sources = await Pick.playSources(ranked, episode: EpisodeRef(season: 1, episode: 2)) { hash, _ in
+            if hash == "h2" { throw EngineError("no magnet") }
+            return "magnet:?xt=urn:btih:\(hash)"
+        }
+        #expect(sources.map(\.magnet) == ["magnet:?xt=urn:btih:h1", "magnet:?xt=urn:btih:h3"])
+        #expect(sources.first?.hint?.season == 1)
+        #expect(sources.first?.hint?.episode == 2)
+        #expect(sources.first?.label == "1080p · 10 seeds · 900 MB · Torrentio · 1337x")
+    }
+}
+
+// MARK: - library
+
+private func entry(_ key: String = "movie:tt1", kind: WatchKind = .movie, imdb: String = "tt1",
+                   season: Int? = nil, episode: Int? = nil, position: Double = 600, duration: Double = 6000) -> ProgressEntry {
+    ProgressEntry(key: key, kind: kind, imdb: imdb, title: "Film", season: season, episode: episode,
+                  magnet: "magnet:?xt=urn:btih:a", position: position, duration: duration)
+}
+
+@Suite struct LibraryTests {
+    @Test func resumesOnlyBetweenOneMinuteAnd92Percent() {
+        var lib = LibraryState()
+        lib.saveProgress(entry(position: 30), now: 1)
+        #expect(lib.resumePosition("movie:tt1") == 0)
+        lib.saveProgress(entry(position: 600), now: 2)
+        #expect(lib.resumePosition("movie:tt1") == 600)
+        lib.saveProgress(entry(position: 5600), now: 3)
+        #expect(lib.isWatched("movie:tt1"))
+        #expect(lib.resumePosition("movie:tt1") == 0)
+    }
+
+    @Test func listsOneEntryPerShowNewestFirst() {
+        var lib = LibraryState()
+        lib.saveProgress(entry("ep:tt9:1:1", kind: .episode, imdb: "tt9", season: 1, episode: 1), now: 1000)
+        lib.saveProgress(entry("ep:tt9:1:2", kind: .episode, imdb: "tt9", season: 1, episode: 2), now: 2000)
+        lib.saveProgress(entry("movie:tt5", imdb: "tt5"), now: 3000)
+        #expect(lib.continueWatching(.episode).map(\.key) == ["ep:tt9:1:2"])
+        #expect(lib.continueWatching().map(\.key) == ["movie:tt5", "ep:tt9:1:2"])
+        #expect(lib.lastEpisode("tt9")?.episode == 2)
+    }
+
+    @Test func marksSeenByHandAndBack() {
+        var lib = LibraryState()
+        let key = LibraryState.episodeKey("tt9", 1, 3)
+        #expect(!lib.isWatched(key))
+        lib.setWatched(key, true)
+        #expect(lib.isWatched(key))
+        // an episode in progress, then marked seen: leaves "Continuar a ver"
+        lib.saveProgress(entry("ep:tt9:1:4", kind: .episode, imdb: "tt9", season: 1, episode: 4), now: 10)
+        #expect(lib.continueWatching(.episode).count == 1)
+        lib.setWatched("ep:tt9:1:4", true)
+        #expect(lib.continueWatching(.episode).isEmpty)
+        #expect(lib.resumePosition("ep:tt9:1:4") == 0)
+    }
+
+    @Test func notSeenBeatsTheAutomaticMarkAndStartsOver() {
+        var lib = LibraryState()
+        lib.saveProgress(entry(position: 5900), now: 1)
+        #expect(lib.isWatched("movie:tt1"))
+        lib.setWatched("movie:tt1", false)
+        #expect(!lib.isWatched("movie:tt1"))
+        #expect(lib.resumePosition("movie:tt1") == 0)
+        #expect(lib.progress["movie:tt1"] == nil)
+        // watched through again: seen once more, without touching the button
+        lib.saveProgress(entry(position: 5900), now: 2)
+        #expect(lib.isWatched("movie:tt1"))
+    }
+
+    @Test func marksAWholeSeasonAndFindsTheNextEpisode() {
+        var lib = LibraryState()
+        let eps = (1...4).map { Episode(season: 1, episode: $0) } + [Episode(season: 0, episode: 1)]
+        lib.setWatched(imdb: "tt9", episodes: [EpisodeRef(season: 1, episode: 1), EpisodeRef(season: 1, episode: 2)], true)
+        #expect(lib.nextUnwatched("tt9", in: eps)?.episode == 3)
+        lib.setWatched(imdb: "tt9", episodes: eps.filter { $0.season == 1 }.map { EpisodeRef(season: $0.season, episode: $0.episode) }, true)
+        #expect(lib.nextUnwatched("tt9", in: eps) == nil)
+    }
+
+    @Test func favouritesAndWatchlistAreSeparateLists() {
+        var lib = LibraryState()
+        let bb = SavedTitle(kind: .series, imdb: "tt0903747", title: "Breaking Bad")
+        lib.toggleFavorite(bb, now: 5)
+        #expect(lib.isFavorite("tt0903747"))
+        #expect(!lib.inWatchlist("tt0903747"))
+        lib.toggleWatchlist(bb, now: 6)
+        lib.toggleFavorite(bb, now: 7)
+        #expect(!lib.isFavorite("tt0903747"))
+        #expect(lib.inWatchlist("tt0903747"))
+    }
+
+    @Test func readsTheOldAppsLibraryAndSurvivesARoundTrip() throws {
+        // exactly the shape the web app wrote to localStorage
+        let old = #"""
+        {"progress":{"ep:tt0475784:1:1":{"key":"ep:tt0475784:1:1","kind":"episode","imdb":"tt0475784","title":"Westworld · S01E01 · The Original","poster":"https://x/p","showTitle":"Westworld","season":1,"episode":1,"episodeTitle":"The Original","magnet":"magnet:?xt=urn:btih:d1","hint":{"file_idx":0,"file_name":"Westworld.S01E01.mkv","season":1,"episode":1},"position":2181.05,"duration":4000,"updatedAt":1796149447926}},
+         "watchlist":[{"kind":"series","imdb":"tt0475784","title":"Westworld","poster":"https://x/p","year":"2016–2022","addedAt":1796595575913}]}
+        """#
+        let lib = try JSONDecoder().decode(LibraryState.self, from: Data(old.utf8))
+        #expect(lib.progress["ep:tt0475784:1:1"]?.hint?.fileName == "Westworld.S01E01.mkv")
+        #expect(lib.resumePosition("ep:tt0475784:1:1") == 2181.05)
+        #expect(lib.watchlist.first?.year == "2016–2022")
+        #expect(lib.favorites.isEmpty)
+
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("pt-lib-\(UUID().uuidString)/library.json")
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        var changed = lib
+        changed.setWatched("ep:tt0475784:1:2", true)
+        try LibraryFile.save(changed, to: url)
+        #expect(LibraryFile.load(url) == changed)
+    }
+
+    @Test func formatsClockTimes() {
+        #expect(Clock.format(754) == "12:34")
+        #expect(Clock.format(3725) == "1:02:05")
+    }
+}
+
+// MARK: - subtitles text, genres
+
+@Suite struct TextTests {
+    @Test func parsesWebVttCues() {
+        let cues = Vtt.parse("WEBVTT\n\n1\n00:00:01.500 --> 00:00:04.000 line:90%\nOlá\nmundo\n\n00:01:05,250 --> 01:00:00.000\nFim\n")
+        #expect(cues.count == 2)
+        #expect(cues[0] == Cue(start: 1.5, end: 4, text: "Olá\nmundo"))
+        #expect(cues[1].start == 65.25)
+        #expect(cues[1].end == 3600)
+    }
+
+    @Test func convertsSrtToVtt() {
+        let vtt = Vtt.fromSrt("\u{FEFF}1\r\n00:00:01,000 --> 00:00:02,000\r\nUm, dois\r\n")
+        #expect(vtt.hasPrefix("WEBVTT\n\n"))
+        #expect(vtt.contains("00:00:01.000 --> 00:00:02.000"))
+        #expect(vtt.contains("Um, dois")) // commas in the text stay
+        #expect(Vtt.parse(vtt).count == 1)
+    }
+
+    @Test func showsGenresInPortuguese() {
+        #expect(Genres.label("Sci-Fi") == "Ficção científica")
+        #expect(Genres.label("Action") == "Ação")
+        #expect(Genres.label("Anime") == "Anime")
+    }
+
+    @Test func seasonsComeInOrderWithSpecialsLast() {
+        let d = SeriesDetail(id: "tt1", name: "X", poster: "", background: "", description: "", year: "", rating: "", runtime: "",
+                             genres: [], trailer: "", episodes: [Episode(season: 0, episode: 1), Episode(season: 2, episode: 1), Episode(season: 1, episode: 1)])
+        #expect(d.seasons == [1, 2, 0])
+    }
+}
