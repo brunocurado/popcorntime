@@ -1,7 +1,7 @@
 # Popcorn Time (fork do Bruno)
 
 ## Objetivo
-App de Mac para ver filmes e séries por streaming de torrents, sem biblioteca em disco: Filmes (YTS + fontes extra) e Séries (Cinemeta), leitor nativo mpv, legendas PT, cache apagada no fim.
+App de Mac para ver filmes e séries por streaming de torrents, sem biblioteca em disco: Filmes (YTS + fontes extra) e Séries (Cinemeta), leitor nativo mpv, legendas PT, cache que fica entre sessões dentro de um limite.
 
 ## Estado (15-Dez-2026)
 - **Decisão do Bruno (15-Dez):** sair do Tauri para app nativa SwiftUI com Liquid Glass (guia `~/projects/liquid-glass-macos-guide.md`); marcar vistos à mão e favoritos; fonte que seca a meio → continuar noutra.
@@ -44,7 +44,7 @@ Arranque do stream (torrent Sintel, medianas de 3 rondas; `tools/auditoria/arran
 
 - Causa (`tools/auditoria/quem_segura.py`): a peça por que o leitor espera tem 6 de 8 blocos feitos e 1 ou 2 pedidos a peers a 0–14 KB/s com 6 a 24 pedidos pendentes, enquanto outro peer envia 4 MB/s. O libtorrent só volta a pedir um bloco a outro peer quando esse não tem mais nada para pedir.
 - Correção em `ltstream.py`: no arranque só as pontas do ficheiro são pedidas (8 MB à cabeça, 1 MB à cauda); quando chegam, ou ao fim de 30 s, abre o ficheiro inteiro com deadlines na janela de leitura, como antes.
-- **Não resolvido:** depois do arranque os mesmos peers lentos ainda custam esperas de 5 a 9 s (salto para os 30% do filme: 15 s até haver imagem). Testado sem ganho claro (3 rondas cada, intervalos sobrepostos): pedir só a janela do leitor (2 e 8 MB, com e sem deadlines), deadlines, `sequential_download`, tempos de espera curtos, desligar o peer lento que segura a peça (`quem_segura.py kick=true`: 2 de 3 rondas melhores, 1 igual).
+- Depois do arranque os peers lentos ainda custavam esperas de 5 a 9 s (salto para os 30% do filme: 15 s até haver imagem). Seis tentativas sem ganho claro na internet; a causa apareceu no laboratório local e está em «Três causas encontradas», ponto 1.
 - Num torrent real (episódio de 928 MB, peças de 8 MB) duas corridas de 70 s deram 32 a 64 MB e resultados demasiado dispersos para concluir. Com peças de 8 MB, o primeiro byte só chega com a peça 0 inteira.
 - Erros meus pelo caminho, corrigidos: peças a irem para o ficheiro `.parts` (o leitor lia um ficheiro vazio, 47 s até abrir); torrent dado como «finished» com poucas peças pedidas (42 peers para 4), resolvido com `close_redundant_connections: false`.
 
