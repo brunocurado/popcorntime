@@ -35,13 +35,16 @@ struct DetailHero<Actions: View>: View {
                     .rounded(16)
                     .shadow(color: .black.opacity(0.4), radius: 20, y: 10)
                 VStack(alignment: .leading, spacing: 10) {
+                    // over a sharp, bright picture the words need their own edge
                     Text(title)
                         .font(.system(size: 36, weight: .bold))
                         .lineLimit(2)
                         .minimumScaleFactor(0.7)
+                        .shadow(color: .black.opacity(0.55), radius: 10, y: 1)
                     FactsLine(facts: facts)
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(.primary.opacity(0.85))
+                        .shadow(color: .black.opacity(0.6), radius: 6, y: 1)
                     if !genres.isEmpty {
                         HStack(spacing: 6) {
                             ForEach(genres.prefix(5), id: \.self) { g in

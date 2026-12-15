@@ -214,7 +214,7 @@ struct MoviesCatalog: View {
             LazyVStack(alignment: .leading, spacing: 30) {
                 LibraryShelves(kind: .movie)
                 VStack(alignment: .leading, spacing: 14) {
-                    SectionHeader(title: heading(model), detail: model.total > 0 ? "\(model.items.count.formatted()) de \(model.total.formatted())" : "")
+                    SectionHeader(title: heading(model), detail: detail(model))
                     LazyVGrid(columns: columns, spacing: 26) {
                         ForEach(model.items) { movie in
                             let key = LibraryState.movieKey(movie.imdbCode)
@@ -248,6 +248,12 @@ struct MoviesCatalog: View {
             }
             await model.reload()
         }
+    }
+
+    private func detail(_ m: MoviesModel) -> String {
+        guard m.total > 0 else { return "" }
+        let count = "\(m.items.count.formatted()) de \(m.total.formatted())"
+        return m.hidden > 0 ? "\(count) · \(m.hidden) de cinema indiano \(m.hidden == 1 ? "escondido" : "escondidos")" : count
     }
 
     private func heading(_ m: MoviesModel) -> String {

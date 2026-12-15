@@ -436,3 +436,38 @@ private func entry(_ key: String = "movie:tt1", kind: WatchKind = .movie, imdb: 
         #expect(CacheFile.load(url.appendingPathExtension("missing")) == CacheIndex())
     }
 }
+
+// MARK: - the catalogue
+
+@Suite struct CatalogueTests {
+    private func movie(_ extra: String) throws -> YtsMovie {
+        let json = """
+        {"id":1,"imdb_code":"tt4154756","title":"T","title_long":"T (2018)","year":2018,"rating":8.4,"runtime":149,"genres":[],"summary":"",
+         "description_full":"","description_intro":"","synopsis":"","yt_trailer_code":"","mpa_rating":"",
+         "background_image":"https://yts/bg.jpg","background_image_original":"https://yts/bg-original.jpg",
+         "small_cover_image":"","medium_cover_image":"","large_cover_image":"","torrents":[],"like_count":0,"download_count":0,
+         "medium_screenshot_image1":"","medium_screenshot_image2":"","medium_screenshot_image3":"",
+         "large_screenshot_image1":"https://yts/shot1.jpg","large_screenshot_image2":"","large_screenshot_image3":"","cast":[]\(extra)}
+        """
+        let d = JSONDecoder()
+        d.keyDecodingStrategy = .convertFromSnakeCase
+        return try d.decode(YtsMovie.self, from: Data(json.utf8))
+    }
+
+    @Test func theWidePictureIsTheSharpestKnownWithTheCataloguesOwnLast() throws {
+        let m = try movie("")
+        #expect(m.backdrops == ["https://images.metahub.space/background/medium/tt4154756/img", "https://yts/shot1.jpg",
+                                "https://yts/bg-original.jpg", "https://yts/bg.jpg"])
+    }
+
+    @Test func indianCinemaIsKnownByTheFilmsLanguage() throws {
+        for code in ["hi", "ta", "te", "ml", "kn", "bn", "mr", "pa", "HI"] {
+            #expect(IndianCinema.includes(try movie(#","language":"\#(code)""#)), "\(code)")
+        }
+        for code in ["en", "fr", "ja", "ko", "pt", "es", ""] {
+            #expect(!IndianCinema.includes(try movie(#","language":"\#(code)""#)), "\(code)")
+        }
+        // a catalogue entry without the field is never hidden
+        #expect(!IndianCinema.includes(try movie("")))
+    }
+}

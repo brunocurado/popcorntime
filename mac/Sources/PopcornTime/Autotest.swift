@@ -295,8 +295,18 @@ enum Autotest {
         let app = appModel
         let lib = app.library.state
         report["library"] = ["progress": lib.progress.count, "watchlist": lib.watchlist.count, "favorites": lib.favorites.count, "imported": app.library.imported]
-        let loaded = await wait(25) { !app.movies.items.isEmpty }
-        mark("movies", ["loaded": loaded, "count": app.movies.items.count, "total": app.movies.total, "error": app.movies.error ?? ""])
+        // PT_SORT=<date_added|year|…> and PT_QUERY=<text>: which list to look at
+        if let s = env["PT_SORT"], let sort = MoviesModel.sorts.first(where: { $0.value == s }) { app.movies.sort = sort }
+        if let q = env["PT_QUERY"] { app.movies.query = q }
+        if let h = env["PT_HIDE_INDIAN"] { app.movies.hideIndian = h == "1" }
+        try? await Task.sleep(for: .milliseconds(600))
+        let loaded = await wait(25) { !app.movies.items.isEmpty && !app.movies.loading }
+        // PT_MORE=<n>: scroll on, n times
+        for _ in 0..<(Int(env["PT_MORE"] ?? "") ?? 0) { await app.movies.loadMore() }
+        mark("movies", ["loaded": loaded, "count": app.movies.items.count, "total": app.movies.total, "hidden": app.movies.hidden,
+                        "indian_on_screen": app.movies.items.filter { IndianCinema.includes($0) }.count,
+                        "languages": Dictionary(grouping: app.movies.items, by: { $0.language ?? "?" }).mapValues(\.count),
+                        "error": app.movies.error ?? ""])
         switch env["PT_OPEN"] ?? "none" {
         case "movie":
             if let m = app.movies.items.first {

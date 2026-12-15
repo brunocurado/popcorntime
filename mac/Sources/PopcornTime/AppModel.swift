@@ -104,7 +104,15 @@ final class MoviesModel {
     var sort = sorts[0]
     var quality = ""
     var genre = ""
+    /// Leave India's cinema out of the lists (a search by name still finds it).
+    var hideIndian = UserDefaults.standard.object(forKey: "pt.hideIndian") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(hideIndian, forKey: "pt.hideIndian") }
+    }
     private(set) var items: [YtsMovie] = []
+    /// films left out of the list on screen by `hideIndian`
+    private(set) var hidden = 0
+    /// films received from the catalogue for the list on screen, shown or not
+    private var received = 0
     private(set) var total = 0
     private(set) var loading = false
     private(set) var error: String?
@@ -116,10 +124,18 @@ final class MoviesModel {
 
     struct Filters: Hashable {
         var query, sort, quality, genre: String
+        var hideIndian = false
     }
 
-    var filters: Filters { Filters(query: query.trimmingCharacters(in: .whitespaces), sort: sort.value, quality: quality, genre: genre) }
-    var hasMore: Bool { items.count < total }
+    var filters: Filters {
+        let q = query.trimmingCharacters(in: .whitespaces)
+        // asked for by name: shown whatever its language
+        return Filters(query: q, sort: sort.value, quality: quality, genre: genre, hideIndian: hideIndian && q.isEmpty)
+    }
+    var hasMore: Bool { received < total }
+    /// A page can be mostly hidden films: keep asking until this many are new on screen.
+    private static let enoughPerLoad = 18
+    private static let pagesPerLoad = 6
 
     /// the filters the list on screen was asked with (nil: nothing asked yet)
     private(set) var asked: Filters?
@@ -143,17 +159,29 @@ final class MoviesModel {
         error = nil
         defer { if gen == generation { loading = false } }
         do {
-            let data = try await engine.listMovies(page: page + 1, query: f.query, sortBy: f.sort, orderBy: sort.order, quality: f.quality, genre: f.genre)
-            guard gen == generation else { return }
-            page += 1
-            total = data.movieCount
-            if reset {
-                items = data.movies
-            } else {
+            var added = 0
+            var first = reset
+            for _ in 0..<Self.pagesPerLoad {
+                let data = try await engine.listMovies(page: page + 1, query: f.query, sortBy: f.sort, orderBy: sort.order, quality: f.quality, genre: f.genre)
+                guard gen == generation else { return }
+                page += 1
+                total = data.movieCount
+                if first {
+                    items = []
+                    hidden = 0
+                    received = 0
+                    first = false
+                }
+                received += data.movies.count
+                let wanted = f.hideIndian ? data.movies.filter { !IndianCinema.includes($0) } : data.movies
+                hidden += data.movies.count - wanted.count
                 let seen = Set(items.map(\.id))
-                items += data.movies.filter { !seen.contains($0.id) }
+                let fresh = wanted.filter { !seen.contains($0.id) }
+                items += fresh
+                added += fresh.count
+                if data.movies.isEmpty { total = received }
+                if added >= Self.enoughPerLoad || !hasMore { break }
             }
-            if data.movies.isEmpty { total = items.count }
         } catch is CancellationError {
         } catch {
             guard gen == generation else { return }

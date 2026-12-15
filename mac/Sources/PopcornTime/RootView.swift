@@ -118,10 +118,12 @@ struct CatalogRoot: View {
                             }
                         }
                         .pickerStyle(.inline)
+                        Divider()
+                        Toggle("Esconder cinema indiano", isOn: $movies.hideIndian)
                     } label: {
                         Label("Ordenar", systemImage: "arrow.up.arrow.down")
                     }
-                    .help("Ordenar e qualidade")
+                    .help("Ordenar, qualidade e o que esconder")
                 }
             }
         }

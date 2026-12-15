@@ -56,6 +56,8 @@ public struct YtsMovie: Decodable, Hashable, Identifiable, Sendable {
     public var synopsis: String
     public var ytTrailerCode: String
     public var mpaRating: String
+    /// ISO 639-1 code of the film's spoken language ("en", "hi"…), when the catalogue says
+    public var language: String?
     public var backgroundImage: String
     public var backgroundImageOriginal: String
     public var smallCoverImage: String
@@ -74,7 +76,15 @@ public struct YtsMovie: Decodable, Hashable, Identifiable, Sendable {
 
     /// Best first: the big cover is sharp on a retina grid, the others are the fallback.
     public var covers: [String] { [largeCoverImage, mediumCoverImage, smallCoverImage].filter { !$0.isEmpty } }
-    public var backdrops: [String] { [backgroundImageOriginal, backgroundImage, largeScreenshotImage1].filter { !$0.isEmpty } }
+    /// Wide picture for the film's page, sharpest first. The catalogue's own
+    /// is 896 px wide (its "original" is the same file): stretched across a
+    /// retina window it is a blur. The picture the series pages use exists
+    /// for films too, by IMDb id, at 1920×1080; then a still of the film
+    /// (1280 px); the catalogue's last.
+    public var backdrops: [String] {
+        let wide = imdbCode.isEmpty ? "" : "https://images.metahub.space/background/medium/\(imdbCode)/img"
+        return [wide, largeScreenshotImage1, backgroundImageOriginal, backgroundImage].filter { !$0.isEmpty }
+    }
     public var screenshots: [String] {
         zip([largeScreenshotImage1, largeScreenshotImage2, largeScreenshotImage3],
             [mediumScreenshotImage1, mediumScreenshotImage2, mediumScreenshotImage3])

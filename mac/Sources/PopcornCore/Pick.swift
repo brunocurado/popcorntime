@@ -55,6 +55,18 @@ public struct PlaySource: Hashable, Sendable {
     }
 }
 
+/// Languages of India's film industries, as the catalogue codes them
+/// (ISO 639-1): Hindi, Tamil, Telugu, Malayalam, Kannada, Bengali, Marathi,
+/// Punjabi, Gujarati, Odia, Assamese, Bhojpuri.
+public enum IndianCinema {
+    public static let languages: Set<String> = ["hi", "ta", "te", "ml", "kn", "bn", "mr", "pa", "gu", "or", "as", "bh"]
+
+    public static func includes(_ movie: YtsMovie) -> Bool {
+        guard let code = movie.language?.lowercased() else { return false }
+        return languages.contains(code)
+    }
+}
+
 public enum Pick {
     /// Same cap the stream engine enforces per file.
     public static let cacheCapBytes: Double = 8 * 1024 * 1024 * 1024
