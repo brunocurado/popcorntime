@@ -24,6 +24,7 @@ struct RootView: View {
             }
             .containerBackground(for: .window) { FrostedBackground() }
             .overlay(alignment: .bottom) { messages }
+            .overlay(alignment: .top) { if app.slowEngine, app.player == nil { SlowEngineNotice() } }
 
             if let player = app.player {
                 PlayerView(model: player)
@@ -61,6 +62,41 @@ struct RootView: View {
         .animation(.easeInOut(duration: 0.25), value: app.notice)
         .animation(.easeInOut(duration: 0.25), value: app.resolving)
         .allowsHitTesting(false)
+    }
+}
+
+/// The fast torrent engine is missing (a Homebrew update can take it away):
+/// said plainly, with the one command that brings it back.
+struct SlowEngineNotice: View {
+    @Environment(AppModel.self) private var app
+    static let command = "brew install libtorrent-rasterbar"
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "tortoise.fill").foregroundStyle(.orange)
+            VStack(alignment: .leading, spacing: 2) {
+                Text("A descarregar com o motor de reserva, bem mais lento").font(.callout.weight(.semibold))
+                Text("O motor rápido (libtorrent) não arrancou. No Terminal: \(Self.command)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            }
+            Button("Copiar comando") {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(Self.command, forType: .string)
+                app.say("Comando copiado. Cola-o no Terminal e reabre a app.")
+            }
+            .buttonStyle(.glass)
+            Button { app.slowEngine = false } label: { Image(systemName: "xmark") }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .help("Esconder até à próxima vez que abrires a app")
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .glassEffect(.regular, in: .rect(cornerRadius: 16))
+        .padding(.top, 8)
+        .transition(.move(edge: .top).combined(with: .opacity))
     }
 }
 

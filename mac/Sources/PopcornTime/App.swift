@@ -31,9 +31,14 @@ struct PopcornTimeApp: App {
                 .task {
                     // the torrent engine takes a moment to find its feet (DHT): start it now
                     // (not for the interface self-test, which plays nothing)
-                    guard ProcessInfo.processInfo.environment["PT_AUTOTEST"] != "ui" else { return }
+                    let env = ProcessInfo.processInfo.environment
+                    guard env["PT_AUTOTEST"] != "ui" || env["PT_WARM"] != nil else { return }
                     try? await Task.sleep(for: .seconds(2))
-                    await appModel.engine.streamWarm()
+                    let engine = await appModel.engine.streamWarm()
+                    if engine == "librqbit" {
+                        appModel.slowEngine = true
+                        AppLog.write("slow-engine", ["engine": "librqbit"])
+                    }
                     // what is on disk from other days: seen, too old or over the limit goes now
                     await appModel.cache.tidy()
                 }

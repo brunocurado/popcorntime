@@ -267,8 +267,12 @@ public extension EngineClient {
         try await call("stream_status", as: StreamStatus?.self)
     }
 
-    func streamWarm() async {
-        try? await send("stream_warm")
+    /// Start the torrent engine ahead of the first film. Answers which one
+    /// came up: "libtorrent", or "librqbit" (the slow fallback).
+    @discardableResult
+    func streamWarm() async -> String? {
+        struct Warm: Decodable, Sendable { let engine: String }
+        return (try? await call("stream_warm", as: Warm.self))?.engine
     }
 
     func subtitles(imdb: String, season: Int?, episode: Int?) async throws -> SubtitlesAnswer {

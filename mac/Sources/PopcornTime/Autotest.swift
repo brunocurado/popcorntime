@@ -303,7 +303,9 @@ enum Autotest {
         let loaded = await wait(25) { !app.movies.items.isEmpty && !app.movies.loading }
         // PT_MORE=<n>: scroll on, n times
         for _ in 0..<(Int(env["PT_MORE"] ?? "") ?? 0) { await app.movies.loadMore() }
+        if env["PT_WARM"] != nil { _ = await wait(15) { app.slowEngine } }
         mark("movies", ["loaded": loaded, "count": app.movies.items.count, "total": app.movies.total, "hidden": app.movies.hidden,
+                        "slow_engine_notice": app.slowEngine,
                         "indian_on_screen": app.movies.items.filter { IndianCinema.includes($0) }.count,
                         "languages": Dictionary(grouping: app.movies.items, by: { $0.language ?? "?" }).mapValues(\.count),
                         "error": app.movies.error ?? ""])

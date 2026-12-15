@@ -274,6 +274,9 @@ final class AppModel {
     var shows: [String: SeriesDetail] = [:]
     /// the next episode, being fetched while the current one plays
     var ahead: AheadTitle?
+    /// the fast torrent engine did not come up: films download on the slow
+    /// fallback until it is repaired (said on screen, with the command)
+    var slowEngine = false
     /// self-test only: sources for a title, instead of searching the internet
     var fixedSources: [String: [PlaySource]] = [:]
     private var noticeTask: Task<Void, Never>?
