@@ -34,6 +34,16 @@ struct PlayRequest {
     var manual = false
 }
 
+/// A new episode of a show being followed, for its shelf.
+struct FreshEpisode: Identifiable, Hashable {
+    var show: SeriesSummary
+    /// the first one not seen
+    var episode: Episode
+    /// how many more came out after it
+    var more: Int
+    var id: String { show.id }
+}
+
 // MARK: - library
 
 /// The library on screen: every change is written to its file.
@@ -438,6 +448,48 @@ final class AppModel {
             if !req.sources.contains(where: { $0.magnet == saved.magnet }) { req.sources.append(saved) }
             req.startAt = library.state.resumePosition(p.key)
             play(req)
+        }
+    }
+
+    // MARK: new episodes
+
+    /// Fetch the episode lists of the shows being followed (a dozen at most),
+    /// so the shelf of new episodes has something to read. Once per launch.
+    func loadFollowedShows() async {
+        let ids = library.state.followedShows(now: Clock.nowMs()).prefix(12)
+        var fetched = 0
+        for id in ids where shows[id] == nil {
+            if let d = try? await engine.seriesMeta(imdb: id) {
+                shows[id] = d
+                fetched += 1
+            }
+        }
+        AppLog.write("new-episodes", ["followed": ids.count, "fetched": fetched, "with_new": newEpisodes().count])
+    }
+
+    /// What came out, of the shows being followed, since each was last
+    /// watched. Read from the library as it is now: marking one seen takes it off.
+    func newEpisodes() -> [FreshEpisode] {
+        let now = Clock.nowMs()
+        let lib = library.state
+        return lib.followedShows(now: now).compactMap { id in
+            guard let show = shows[id] else { return nil }
+            let new = lib.newEpisodes(imdb: id, episodes: show.episodes, now: now)
+            return new.first.map { FreshEpisode(show: show.summary, episode: $0, more: new.count - 1) }
+        }
+    }
+
+    /// Play an episode from a shelf: the best source is looked for first.
+    func play(show: SeriesSummary, episode: Episode) {
+        guard resolving == nil else { return }
+        resolving = "A procurar a melhor fonte…"
+        Task {
+            defer { resolving = nil }
+            do {
+                play(try await request(show: show, episode: episode))
+            } catch {
+                say(error.localizedDescription)
+            }
         }
     }
 

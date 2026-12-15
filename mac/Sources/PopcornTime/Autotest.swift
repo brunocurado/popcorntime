@@ -273,6 +273,23 @@ enum Autotest {
         try? await Task.sleep(for: .seconds(2))
     }
 
+    /// A followed show with an episode out yesterday, for a picture of the shelf.
+    static func fakeNewEpisode() {
+        let app = appModel
+        let imdb = "tt0475784"
+        func iso(_ daysAgo: Double) -> String { ISO8601DateFormatter().string(from: Date().addingTimeInterval(-daysAgo * 86_400)) }
+        let json = """
+        {"id":"\(imdb)","name":"Westworld","poster":"https://images.metahub.space/poster/medium/\(imdb)/img","background":"","description":"",
+         "year":"2016","rating":"","runtime":"","genres":[],"trailer":"",
+         "episodes":[{"season":5,"episode":1,"title":"Um","overview":"","thumbnail":"","released":"\(iso(9))"},
+                     {"season":5,"episode":2,"title":"Dois","overview":"","thumbnail":"","released":"\(iso(1))"}]}
+        """
+        guard let show = try? JSONDecoder().decode(SeriesDetail.self, from: Data(json.utf8)) else { return }
+        app.shows[imdb] = show
+        app.library.toggleFavorite(SavedTitle(kind: .series, imdb: imdb, title: "Westworld", poster: show.poster, year: "2016"))
+        mark("new-episodes", ["on_shelf": app.newEpisodes().map { "\($0.show.name) \(Pick.episodeTag($0.episode.season, $0.episode.episode)) +\($0.more)" }])
+    }
+
     static func settings() async {
         // the same view the Settings window shows, in a window of the test's own
         // (the real one only opens from the menu)
@@ -316,6 +333,7 @@ enum Autotest {
                 mark("opened movie", ["title": m.title])
             }
         case "series":
+            if env["PT_FAKE_NEW"] != nil { fakeNewEpisode() }
             app.tab = .series
             let ok = await wait(25) { !app.series.items.isEmpty }
             mark("series", ["loaded": ok, "count": app.series.items.count, "error": app.series.error ?? ""])

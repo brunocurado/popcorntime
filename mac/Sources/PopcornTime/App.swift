@@ -41,6 +41,8 @@ struct PopcornTimeApp: App {
                     }
                     // what is on disk from other days: seen, too old or over the limit goes now
                     await appModel.cache.tidy()
+                    // new episodes of the shows being followed
+                    await appModel.loadFollowedShows()
                 }
         }
         .windowStyle(.hiddenTitleBar)

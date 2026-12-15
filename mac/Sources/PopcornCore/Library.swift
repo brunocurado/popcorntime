@@ -160,6 +160,39 @@ public struct LibraryState: Codable, Equatable, Sendable {
         episodes.first { $0.season > 0 && !isWatched(Self.episodeKey(imdb, $0.season, $0.episode)) }
     }
 
+    // MARK: new episodes
+
+    /// How long after the last episode watched a show still counts as followed.
+    public static let followedForDays: Double = 120
+    /// With nothing watched yet (a favourite just added), "new" means this recent.
+    public static let newWithinDays: Double = 30
+
+    /// Shows to look at for new episodes: favourites, "Ver depois", and the
+    /// ones watched lately. Most recently touched first.
+    public func followedShows(now: Double) -> [String] {
+        var when: [String: Double] = [:]
+        for t in favorites + watchlist where t.kind == .series { when[t.imdb] = max(when[t.imdb] ?? 0, t.addedAt) }
+        let recent = now - Self.followedForDays * 86_400_000
+        for p in progress.values where p.kind == .episode && p.updatedAt >= recent {
+            when[p.imdb] = max(when[p.imdb] ?? 0, p.updatedAt)
+        }
+        return when.sorted { $0.value > $1.value }.map(\.key)
+    }
+
+    /// Episodes of a show that came out since it was last watched (or lately,
+    /// when none was), not seen yet, in airing order. Catching up on an old
+    /// show brings nothing here: its episodes are older than the last sitting.
+    public func newEpisodes(imdb: String, episodes: [Episode], now: Double) -> [Episode] {
+        let last = lastEpisode(imdb)
+        let since = last?.updatedAt ?? (now - Self.newWithinDays * 86_400_000)
+        return episodes.filter { ep in
+            guard ep.season > 0, let out = EpisodeDate.ms(ep.released), out <= now, out > since else { return false }
+            if let s = last?.season, let e = last?.episode, (ep.season, ep.episode) <= (s, e) { return false }
+            return !isWatched(Self.episodeKey(imdb, ep.season, ep.episode))
+        }
+        .sorted { ($0.season, $0.episode) < ($1.season, $1.episode) }
+    }
+
     // MARK: lists
 
     public func inWatchlist(_ imdb: String) -> Bool { watchlist.contains { $0.imdb == imdb } }
@@ -179,6 +212,17 @@ public struct LibraryState: Codable, Equatable, Sendable {
     public mutating func toggleFavorite(_ item: SavedTitle, now: Double) { Self.toggle(&favorites, item, now: now) }
 
     public var isEmpty: Bool { progress.isEmpty && watchlist.isEmpty && favorites.isEmpty && watched.isEmpty }
+}
+
+public enum EpisodeDate {
+    /// "2026-12-14T02:00:00.000Z" → milliseconds since 1970 (nil when empty or unreadable).
+    public static func ms(_ iso: String) -> Double? {
+        guard !iso.isEmpty else { return nil }
+        let precise = ISO8601DateFormatter()
+        precise.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        guard let d = precise.date(from: iso) ?? ISO8601DateFormatter().date(from: iso) else { return nil }
+        return d.timeIntervalSince1970 * 1000
+    }
 }
 
 public enum Clock {

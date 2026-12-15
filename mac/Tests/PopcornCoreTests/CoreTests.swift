@@ -471,3 +471,62 @@ private func entry(_ key: String = "movie:tt1", kind: WatchKind = .movie, imdb: 
         #expect(!IndianCinema.includes(try movie("")))
     }
 }
+
+// MARK: - new episodes
+
+@Suite struct NewEpisodeTests {
+    private let day = 86_400_000.0
+    private let now = 1_797_379_200_000.0 // 16-Dec-2026
+
+    private func iso(daysAgo: Double) -> String {
+        ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: (now - daysAgo * day) / 1000))
+    }
+
+    private func watched(_ lib: inout LibraryState, _ imdb: String, _ s: Int, _ e: Int, daysAgo: Double, to position: Double = 3000) {
+        lib.saveProgress(ProgressEntry(key: LibraryState.episodeKey(imdb, s, e), kind: .episode, imdb: imdb, title: "Show", season: s, episode: e,
+                                       magnet: "magnet:?xt=urn:btih:x", position: position, duration: 3000), now: now - daysAgo * day)
+    }
+
+    @Test func anEpisodeOutSinceTheLastSittingIsNew() {
+        var lib = LibraryState()
+        watched(&lib, "tt1", 2, 4, daysAgo: 6)
+        let eps = [Episode(season: 2, episode: 4, released: iso(daysAgo: 8)), Episode(season: 2, episode: 5, released: iso(daysAgo: 1)),
+                   Episode(season: 2, episode: 6, released: iso(daysAgo: -6))]
+        #expect(lib.newEpisodes(imdb: "tt1", episodes: eps, now: now).map(\.episode) == [5]) // 6 has not aired
+    }
+
+    @Test func catchingUpOnAnOldShowBringsNothing() {
+        // Westworld's second season in 2026: the next episode exists, but it is not news
+        var lib = LibraryState()
+        watched(&lib, "tt0475784", 2, 2, daysAgo: 0.1)
+        let eps = (1...10).map { Episode(season: 2, episode: $0, released: "2018-0\(4 + $0 / 5)-2\($0 % 9)T01:00:00.000Z") }
+        #expect(lib.newEpisodes(imdb: "tt0475784", episodes: eps, now: now).isEmpty)
+    }
+
+    @Test func aFavouriteNeverWatchedShowsOnlyWhatCameOutLately() {
+        var lib = LibraryState()
+        lib.toggleFavorite(SavedTitle(kind: .series, imdb: "tt2", title: "Nova"), now: now)
+        let eps = [Episode(season: 1, episode: 1, released: iso(daysAgo: 200)), Episode(season: 3, episode: 1, released: iso(daysAgo: 10)),
+                   Episode(season: 3, episode: 2, released: iso(daysAgo: 3)), Episode(season: 0, episode: 1, released: iso(daysAgo: 2))]
+        #expect(lib.newEpisodes(imdb: "tt2", episodes: eps, now: now).map(\.episode) == [1, 2]) // the special (season 0) is left out
+        lib.setWatched(LibraryState.episodeKey("tt2", 3, 1), true)
+        #expect(lib.newEpisodes(imdb: "tt2", episodes: eps, now: now).map(\.episode) == [2])
+    }
+
+    @Test func followsFavouritesWatchlistAndWhatWasWatchedLately() {
+        var lib = LibraryState()
+        lib.toggleFavorite(SavedTitle(kind: .series, imdb: "fav", title: "F"), now: now - 50 * day)
+        lib.toggleWatchlist(SavedTitle(kind: .series, imdb: "later", title: "L"), now: now - 40 * day)
+        lib.toggleFavorite(SavedTitle(kind: .movie, imdb: "film", title: "M"), now: now)
+        watched(&lib, "recent", 1, 1, daysAgo: 2)
+        watched(&lib, "dropped", 1, 1, daysAgo: 200)
+        #expect(lib.followedShows(now: now) == ["recent", "later", "fav"])
+    }
+
+    @Test func readsTheCataloguesDates() {
+        #expect(EpisodeDate.ms("2026-12-14T02:00:00.000Z") == 1_797_213_600_000)
+        #expect(EpisodeDate.ms("2026-12-14T02:00:00Z") == 1_797_213_600_000)
+        #expect(EpisodeDate.ms("") == nil)
+        #expect(EpisodeDate.ms("em breve") == nil)
+    }
+}

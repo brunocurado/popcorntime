@@ -93,8 +93,8 @@ struct SectionHeader: View {
 
 // MARK: - the shelves above a catalogue
 
-/// "Continuar a ver", "Favoritos" and "Ver depois" for one catalogue. Each
-/// row only exists when it has something in it.
+/// "Episódios novos" (series), "Continuar a ver", "Favoritos" and "Ver depois"
+/// for one catalogue. Each row only exists when it has something in it.
 struct LibraryShelves: View {
     let kind: TitleKind
     @Environment(AppModel.self) private var app
@@ -104,6 +104,12 @@ struct LibraryShelves: View {
         let inProgress = lib.continueWatching(kind == .movie ? .movie : .episode)
         let favorites = lib.favorites.filter { $0.kind == kind }
         let later = lib.watchlist.filter { $0.kind == kind }
+        let fresh = kind == .series ? app.newEpisodes() : []
+        if !fresh.isEmpty {
+            shelf("Episódios novos") {
+                ForEach(fresh) { f in FreshCard(item: f) }
+            }
+        }
         if !inProgress.isEmpty {
             shelf("Continuar a ver") {
                 ForEach(inProgress) { p in ContinueCard(entry: p) }
@@ -166,6 +172,32 @@ private struct ContinueCard: View {
             return "\(Pick.episodeTag(s, e)) · \(at)"
         }
         return "parado em \(at)"
+    }
+}
+
+/// An episode that came out since the show was last watched: one tap plays it.
+private struct FreshCard: View {
+    let item: FreshEpisode
+    @Environment(AppModel.self) private var app
+
+    var body: some View {
+        let ep = item.episode
+        let tag = Pick.episodeTag(ep.season, ep.episode)
+        PosterCard(
+            title: item.show.name,
+            detail: [tag, Fmt.date(ep.released), item.more > 0 ? "+\(item.more)" : ""].filter { !$0.isEmpty }.joined(separator: " · "),
+            urls: Posters.sharp(item.show.poster),
+            symbol: "tv",
+            favorite: app.library.state.isFavorite(item.show.id)
+        ) { app.play(show: item.show, episode: ep) }
+            .frame(width: 138)
+            .help(ep.title.isEmpty ? "Ver \(tag)" : "Ver \(tag) · \(ep.title)")
+            .contextMenu {
+                Button("Abrir a série") { app.path.append(.series(item.show)) }
+                Button("Marcar \(tag) como visto") {
+                    app.library.setWatched(LibraryState.episodeKey(item.show.id, ep.season, ep.episode), true)
+                }
+            }
     }
 }
 
