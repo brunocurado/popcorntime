@@ -52,16 +52,35 @@ Interface nova (capturas do autoteste, janela 1240×800): primeiro cartaz aos ~1
 
 Teste de reprodução na app empacotada (Sintel, `mac/tools/autoteste.sh play`, 1 corrida): stream em 2,1 s, ficheiro aberto aos 6,8 s, a tocar aos 8,2 s; libtorrent, descodificação por hardware (videotoolbox); 14 legendas listadas com a impressão digital do ficheiro (`hashed: true`); legenda entregue ao mpv e desenhada por ele (captura), acerto manual aplicado (`sub-delay 0,5`); salto para os 266 s com imagem 15,1 s depois; pausa segura o relógio; posição guardada ao fechar (268,5 s); stream apagado. Nos primeiros 12 s o mpv contou 45 fotogramas largados com a janela atrás de outras: por ver com a janela à frente.
 
+## Cache que fica, episódio seguinte, legendas guardadas (15-Dez, pedido do Bruno)
+- **O que fica no Mac:** o que se está a ver e o episódio seguinte. Cada torrent na sua pasta em `~/Library/Caches/app.popcorntime.mac/kept/<hash>/`, com os metadados ao lado: reabre sem ninguém a quem pedir e o libtorrent encontra o que lá está. O registo de que título é cada um vive em `Application Support/…/cache.json`; as legendas em `…/legendas/`.
+- **O que sai sozinho** (`CachePolicy`, testada): títulos vistos; fontes de que a app não tem registo; o que ficar um mês parado; acima do limite, o usado há mais tempo. O que está a tocar e o que está a ser adiantado nunca saem.
+- **Definições:** espaço em uso, slider de 0 a 50 GB (por omissão 10; 0 = não guardar, como antes) e «Limpar cache».
+- **Episódio seguinte:** começa a descarregar quando o atual está completo em disco; «seguinte» abre-o do disco.
+- **Legendas:** a legenda escolhida, o acerto medido (só vale para o mesmo ficheiro) e o ajuste manual ficam com o filme.
+- **Registo da app:** `~/Library/Logs/app.popcorntime.mac/app.<data>.log`, ao lado do do motor: cada fonte largada e porquê, cada ficheiro aberto, cada acerto de legendas.
+
+Provado sem internet (`tools/auditoria/prova_app.py all`, 23 verificações, na app empacotada): um torrent servido em 127.0.0.1 (`enxame_local.py`) a velocidade escolhida, que se manda parar a pedido.
+- Fechar a meio e voltar com o seed desligado: abre em 1,4 s, no mesmo segundo, com a mesma legenda e o mesmo ajuste; o seed enviou 0 bytes depois de parado.
+- Fonte que seca a meio: a reserva entra 21 a 26 s depois (é o tempo da regra: 20 s sem bytes), no mesmo segundo.
+- Episódio seguinte adiantado: abre em 1 s com o seed dele desligado; marcado o primeiro como visto, sai do disco e o segundo fica.
+
+Três causas encontradas e corrigidas no mesmo dia:
+1. **Esperas a meio do filme.** O libtorrent só entrega uma peça com deadline a um peer com menos de 2 s de pedidos em fila, e por omissão mantém cada peer ocupado com 3 s: nenhum peer ocupado servia, e a peça que o leitor esperava ficava ao acaso. Com `request_queue_time: 1`, num seed único a 1,5 MB/s (`prova_salto.py`, medianas): 4 MB depois de um salto em 4,5 s (eram 15,7 s), maior espera 0,6 s (eram 5,8 s). **Por confirmar num torrent real** (`arranque_motor.py`, com a linha livre).
+2. **Fontes largadas no arranque.** A 15-Dez às 17:08 a app largou três fontes seguidas, cada uma ~27 s depois de arrancar (registo do motor: `stream_play` às 20:08:05, 20:08:32, 20:09:00 UTC, nova procura às 20:09:28). A regra de velocidade julgava o arranque, em que só as pontas do ficheiro são pedidas. Agora o arranque não é julgado e «lenta de mais» espera 60 s enquanto o filme não abriu. A causa exata daquela noite não ficou registada (a app ainda não tinha registo próprio): é a explicação mais provável, não um facto medido.
+3. **Janela tapada.** Com a janela tapada ou minimizada o filme abrandava (3,6 s de filme em 6 s) e o som adiantava-se 2 s. A camada de vídeo passa a dizer ao mpv para saltar o fotograma quando não há desenho: 5,6 s em 6 s, som e imagem juntos.
+
 ## Por fazer / por provar
-1. **O Bruno ver a app:** vidro sobre o filme, legendas do mpv (tamanho, posição), fluidez, arrastar a janela pela barra do leitor (`WindowDragGesture`, por provar com rato real). Abrir sem instalar: `open "mac/dist/Popcorn Time.app"`.
-2. **Fonte que seca a meio** (pedido do Bruno, 15-Dez): a regra (`StreamWatch`) passa nos testes e a troca para outra fonte no mesmo segundo está escrita; falta um teste ao vivo.
-3. **Continuar por cima do que já desceu** (pedido do Bruno, 15-Dez): só é possível com outro torrent que tenha o mesmo ficheiro byte a byte. Medido a 15-Dez em 8 episódios (484 fontes): a fonte do topo tinha uma gémea (mesmo nome de ficheiro e mesmo tamanho, outro hash) em 0 de 8; em toda a lista, 4 pares. A medida conta por baixo: metade das fontes não diz o nome do ficheiro antes de se ir buscar o torrent, e o tamanho vem arredondado. Não construído; decidir com o Bruno. O que já existe: voltar a pedir peers ao mesmo torrent (aí aproveita tudo).
-4. Esperas de 5 a 9 s depois do arranque (ver «Não resolvido» acima).
-5. Instalada a 15-Dez em `/Applications/Popcorn Time.app` (versão `c013021`) e validada pelo Bruno; a antiga e o código dela saíram. Ficaram por rever, por serem documentos da comunidade do projeto de origem: `CONTRIBUTING.md` (ainda fala de `pnpm translate`) e a captura do `README.md` (é da app antiga).
-6. Push do branch para o fork (`origin`).
+1. **Aviso quando o motor rápido falha** (libtorrent em falta → motor de reserva, ~6× mais lento): hoje só se vê nas Definições e no painel «i» do leitor.
+2. **Prateleira «Episódios novos»** para as séries seguidas.
+3. **Confirmar num torrent real** as esperas a meio do filme (`tools/auditoria/arranque_motor.py 3`) e ler o `app.<data>.log` depois de uma noite de uso do Bruno.
+4. **O Bruno ver:** vidro sobre o filme, legendas do mpv (tamanho, posição), arrastar a janela pela barra do leitor.
+5. **Continuar por cima do que já desceu noutra fonte:** não construído (0 de 8 episódios tinham fonte gémea). Com a cache, reabrir o mesmo torrent já continua de onde ficou.
+6. Instalada a 15-Dez (18:38) a versão `5a97a43` em `/Applications/Popcorn Time.app`; a anterior (`c013021`) está em `mac/dist/anterior/` até esta ser validada.
+7. Push do branch para o fork (`origin`): há commits locais por enviar.
 
 ## Limites
 - Um separador por catálogo: Filmes e Séries. Sem contas, onboarding nem região.
-- Áudio original com legendas, nunca dobragens. Ficheiros pequenos (episódio ≈ 1 GB), cache apagada no fim.
-- Nunca medir a rede enquanto ele está a ver um filme (`pgrep -f "Popcorn Time"` antes de qualquer teste de stream).
+- Áudio original com legendas, nunca dobragens. Ficheiros pequenos (episódio ≈ 1 GB). A cache fica entre sessões, dentro do limite das Definições (decisão do Bruno a 15-Dez; antes era apagada no fim).
+- Nunca medir a rede enquanto ele está a ver um filme. Os testes em `enxame_local.py` não saem de 127.0.0.1 e podem correr a qualquer hora.
 - Liquid Glass é o motor da Apple (`glassEffect`, `NSVisualEffectView`), nunca imitação.
