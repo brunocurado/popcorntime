@@ -57,7 +57,7 @@ Teste de reprodução na app empacotada (Sintel, `mac/tools/autoteste.sh play`, 
 2. **Fonte que seca a meio** (pedido do Bruno, 15-Dez): a regra (`StreamWatch`) passa nos testes e a troca para outra fonte no mesmo segundo está escrita; falta um teste ao vivo.
 3. **Continuar por cima do que já desceu** (pedido do Bruno, 15-Dez): só é possível com outro torrent que tenha o mesmo ficheiro byte a byte. Medido a 15-Dez em 8 episódios (484 fontes): a fonte do topo tinha uma gémea (mesmo nome de ficheiro e mesmo tamanho, outro hash) em 0 de 8; em toda a lista, 4 pares. A medida conta por baixo: metade das fontes não diz o nome do ficheiro antes de se ir buscar o torrent, e o tamanho vem arredondado. Não construído; decidir com o Bruno. O que já existe: voltar a pedir peers ao mesmo torrent (aí aproveita tudo).
 4. Esperas de 5 a 9 s depois do arranque (ver «Não resolvido» acima).
-5. Instalar em `/Applications/Popcorn Time.app` (`mac/build.sh --install`) e, depois de validada, retirar a app e o código Tauri.
+5. Instalada a 15-Dez em `/Applications/Popcorn Time.app` (versão `c013021`, ao lado da antiga). Depois de o Bruno a validar: retirar a app e o código Tauri.
 6. Push do branch para o fork (`origin`).
 
 ## Limites
