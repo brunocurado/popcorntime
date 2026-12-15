@@ -420,7 +420,9 @@ struct MovieDetailView: View {
         Task {
             do {
                 let magnet = try await app.engine.magnet(hash: c.hash, name: c.title)
-                app.play(app.request(movie: m, sources: [PlaySource(magnet: magnet, hint: FileHint(fileIdx: c.fileIdx, fileName: c.fileName), label: Pick.label(c))]))
+                var req = app.request(movie: m, sources: [PlaySource(magnet: magnet, hint: FileHint(fileIdx: c.fileIdx, fileName: c.fileName), label: Pick.label(c))])
+                req.manual = true
+                app.play(req)
             } catch {
                 playError = error.localizedDescription
             }
@@ -624,7 +626,9 @@ struct SeriesDetailView: View {
             do {
                 let magnet = try await app.engine.magnet(hash: c.hash, name: c.title)
                 let hint = FileHint(fileIdx: c.fileIdx, fileName: c.fileName, season: ep.season, episode: ep.episode)
-                app.play(app.request(show: d.summary, episode: ep, sources: [PlaySource(magnet: magnet, hint: hint, label: Pick.label(c))]))
+                var req = app.request(show: d.summary, episode: ep, sources: [PlaySource(magnet: magnet, hint: hint, label: Pick.label(c))])
+                req.manual = true
+                app.play(req)
             } catch {
                 playError = error.localizedDescription
             }

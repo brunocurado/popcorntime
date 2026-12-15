@@ -83,31 +83,28 @@ final class ImageCache: @unchecked Sendable {
         let k = key(url, maxPixel)
         if let hit = memory.object(forKey: k) { return hit }
         guard let u = URL(string: url), u.scheme == "https" || u.scheme == "http" else { return nil }
-        lock.lock()
-        if let running = inflight[k as String] {
-            lock.unlock()
-            return await running.value
+        let key = k as String
+        let (task, mine): (Task<CGImage?, Never>, Bool) = lock.withLock {
+            if let running = inflight[key] { return (running, false) }
+            let fresh = Task<CGImage?, Never> { [session, memory] in
+                guard let (data, response) = try? await session.data(from: u),
+                      (response as? HTTPURLResponse)?.statusCode == 200,
+                      let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
+                let options: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceShouldCacheImmediately: true,
+                    kCGImageSourceThumbnailMaxPixelSize: maxPixel,
+                ]
+                guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+                memory.setObject(image, forKey: k)
+                return image
+            }
+            inflight[key] = fresh
+            return (fresh, true)
         }
-        let task = Task<CGImage?, Never> { [session, memory] in
-            guard let (data, response) = try? await session.data(from: u),
-                  (response as? HTTPURLResponse)?.statusCode == 200,
-                  let source = CGImageSourceCreateWithData(data as CFData, nil) else { return nil }
-            let options: [CFString: Any] = [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceShouldCacheImmediately: true,
-                kCGImageSourceThumbnailMaxPixelSize: maxPixel,
-            ]
-            guard let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
-            memory.setObject(image, forKey: k)
-            return image
-        }
-        inflight[k as String] = task
-        lock.unlock()
         let result = await task.value
-        lock.lock()
-        inflight[k as String] = nil
-        lock.unlock()
+        if mine { lock.withLock { inflight[key] = nil } }
         return result
     }
 }

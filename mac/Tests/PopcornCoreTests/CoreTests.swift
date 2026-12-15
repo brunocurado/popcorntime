@@ -247,3 +247,62 @@ private func entry(_ key: String = "movie:tt1", kind: WatchKind = .movie, imdb: 
         #expect(d.seasons == [1, 2, 0])
     }
 }
+
+// MARK: - giving up on a source
+
+@Suite struct StreamWatchTests {
+    /// 1 GB episode of 45 min: needs ~398 KB/s
+    private func run(_ w: inout StreamWatch, from: Double, to: Double, start: Double, rate: Double, ahead: Double) -> (StreamWatch.Verdict?, Double) {
+        var bytes = start
+        var t = from
+        var last: StreamWatch.Verdict?
+        while t <= to {
+            last = w.feed(now: t, progressBytes: bytes, totalBytes: 1_073_741_824, ahead: ahead,
+                          fileSize: 1_073_741_824, duration: 2700, episode: true)
+            if last != nil { return (last, t) }
+            bytes += rate
+            t += 1
+        }
+        return (nil, bytes)
+    }
+
+    @Test func aHealthySourceIsLeftAlone() {
+        var w = StreamWatch()
+        #expect(run(&w, from: 0, to: 300, start: 0, rate: 2_000_000, ahead: 10).0 == nil)
+    }
+
+    @Test func aSlowSourceIsNamedAfterTheGraceWithItsNumbers() {
+        var w = StreamWatch()
+        let (v, at) = run(&w, from: 0, to: 120, start: 0, rate: 100_000, ahead: 10)
+        guard case .slow(let speed, let need)? = v else { Issue.record("expected slow, got \(String(describing: v))"); return }
+        #expect(at >= StreamWatch.grace)
+        #expect(abs(speed - 100_000) < 5_000)
+        #expect(abs(need - 1_073_741_824.0 / 2700) < 1)
+    }
+
+    @Test func slowIsForgivenWhileThereIsPlentyBuffered() {
+        var w = StreamWatch()
+        #expect(run(&w, from: 0, to: 120, start: 0, rate: 100_000, ahead: 200).0 == nil)
+    }
+
+    @Test func aSourceThatDriesUpMidFilmIsDeadOnceTheBufferRunsLow() {
+        // what happened on 15-Dec: fine up to 68.5 %, then nobody left
+        var w = StreamWatch()
+        let (ok, bytes) = run(&w, from: 0, to: 600, start: 0, rate: 1_200_000, ahead: 120)
+        #expect(ok == nil)
+        // nothing comes in any more, but two minutes are buffered: keep watching
+        let (waiting, _) = run(&w, from: 601, to: 660, start: bytes, rate: 0, ahead: 120)
+        #expect(waiting == nil)
+        // the buffer is nearly used up: now it is time to leave
+        let (v, at) = run(&w, from: 661, to: 700, start: bytes, rate: 0, ahead: 30)
+        guard case .dead(let seconds)? = v else { Issue.record("expected dead, got \(String(describing: v))"); return }
+        #expect(at == 661)
+        #expect(seconds >= 60)
+    }
+
+    @Test func aFinishedDownloadIsNeverDead() {
+        var w = StreamWatch()
+        _ = run(&w, from: 0, to: 30, start: 1_073_741_824, rate: 0, ahead: 5)
+        #expect(run(&w, from: 31, to: 200, start: 1_073_741_824, rate: 0, ahead: 5).0 == nil)
+    }
+}

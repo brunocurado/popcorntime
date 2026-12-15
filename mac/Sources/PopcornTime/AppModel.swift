@@ -30,6 +30,8 @@ struct PlayRequest {
     var episodeTitle: String?
     /// resume position in seconds
     var startAt: Double = 0
+    /// the source was chosen by hand (it is only left when it dies)
+    var manual = false
 }
 
 // MARK: - library
@@ -330,6 +332,26 @@ final class AppModel {
                            startAt: library.state.resumePosition(key))
     }
 
+    /// Fresh sources for what is playing, for when its own ran out: searched
+    /// again now, ranked with live seeds, without the ones already tried.
+    func moreSources(for r: PlayRequest, excluding tried: Set<String>) async -> [PlaySource] {
+        var found: [Candidate] = []
+        var ref: EpisodeRef?
+        if r.kind == .episode, let s = r.season, let e = r.episode {
+            ref = EpisodeRef(season: s, episode: e)
+            found = ((try? await engine.episodeSources(imdb: r.imdb, show: r.showTitle ?? r.title, season: s, episode: e)) ?? []).map(Candidate.init)
+        } else if let movie = try? await engine.movie(imdb: r.imdb) {
+            let extras = (try? await engine.movieSources(imdb: r.imdb, title: movie.title, year: movie.year)) ?? []
+            found = candidates(movie: movie, extras: extras)
+        } else {
+            found = ((try? await engine.movieSources(imdb: r.imdb, title: r.title, year: Int(r.subtitle) ?? 0)) ?? []).map(Candidate.init)
+        }
+        found.removeAll { tried.contains($0.hash.lowercased()) }
+        let ranked = await Pick.rankLive(found, episode: ref, check: checkHealth())
+        let engine = engine
+        return await Pick.playSources(ranked, episode: ref) { try await engine.magnet(hash: $0, name: $1) }
+    }
+
     /// "Continuar a ver": pick again with today's sources (smaller files, live
     /// seeds) instead of trusting the torrent saved weeks ago; that one is
     /// the fallback when nothing better is found.
@@ -370,10 +392,23 @@ final class AppModel {
         if let player {
             player.replace(request)
         } else {
+            setToolbar(visible: false)
             withAnimation(.easeInOut(duration: 0.25)) {
                 player = PlayerModel(request: request, app: self)
             }
         }
+    }
+
+    /// The catalogue's toolbar belongs to the window, above everything drawn
+    /// in it: while a film plays it is taken away, so the picture has the
+    /// whole window.
+    private func setToolbar(visible: Bool) {
+        mainWindow?.toolbar?.isVisible = visible
+    }
+
+    var mainWindow: NSWindow? {
+        NSApp.windows.first { $0.identifier?.rawValue.contains("main") == true }
+            ?? NSApp.windows.first { $0.toolbar != nil && $0.isVisible }
     }
 
     /// Open a title kept in a list (favourites, "Ver depois").
@@ -395,6 +430,7 @@ final class AppModel {
     func closePlayer() {
         guard let p = player else { return }
         p.close()
+        setToolbar(visible: true)
         withAnimation(.easeInOut(duration: 0.25)) { player = nil }
     }
 

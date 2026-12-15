@@ -27,14 +27,6 @@ final class PlayerModel {
     static let leadSeconds: Double = 120
     /// Never hold the film longer than this waiting for subtitles.
     static let maxWait: Double = 120
-    /// Give a new source this long before judging its speed.
-    static let slowGrace: Double = 25
-    /// Speed is averaged over this window.
-    static let slowWindow: Double = 20
-    /// Download must beat the film's own bitrate by this much…
-    static let slowFactor = 1.1
-    /// …unless this much film is already buffered ahead.
-    static let aheadOk: Double = 90
     /// Still looking for peers after this long → the next source.
     static let stuckConnecting: Double = 45
 
@@ -99,8 +91,10 @@ final class PlayerModel {
     @ObservationIgnored private var subsKey = ""
     @ObservationIgnored private var subAdded = false
     @ObservationIgnored private var subFile: URL
-    @ObservationIgnored private var samples: [(t: Date, bytes: Double)] = []
-    @ObservationIgnored private var sourceStarted = Date()
+    @ObservationIgnored private var watch = StreamWatch()
+    @ObservationIgnored private var findingSource = false
+    @ObservationIgnored private var searches = 0
+    @ObservationIgnored private var lastSearch = Date.distantPast
     @ObservationIgnored private var statusBusy = false
     @ObservationIgnored private var streamTask: Task<Void, Never>?
     @ObservationIgnored private var subsTask: Task<Void, Never>?
@@ -202,7 +196,7 @@ final class PlayerModel {
         currentStart = max(0, startAt)
         time = currentStart
         seekTarget = nil
-        samples = []
+        watch = StreamWatch()
         _ = mpv?.setProperty("pause", to: "yes")
         guard let source = current else {
             error = "Este título não tem nenhuma fonte."
@@ -217,7 +211,6 @@ final class PlayerModel {
                     return
                 }
                 self.info = i
-                self.sourceStarted = Date()
                 self.mpv?.load(i.url, start: self.currentStart)
                 self.applyVolume()
                 // subtitles belong to the title, not to the source: a switch keeps them
@@ -226,18 +219,14 @@ final class PlayerModel {
                 guard gen == self.generation, !self.closed else { return }
                 let message = error.localizedDescription
                 if message.contains("superseded") { return }
-                if self.hasReserve {
-                    self.switchSource("Esta fonte falhou")
-                } else {
-                    self.error = Self.friendly(message)
-                }
+                self.leave("Esta fonte falhou", orFail: Self.friendly(message))
             }
         }
         connectTask?.cancel()
         connectTask = Task {
             try? await Task.sleep(for: .seconds(Self.stuckConnecting))
-            guard !Task.isCancelled, gen == self.generation, self.info == nil, self.error == nil, self.hasReserve else { return }
-            self.switchSource("Sem peers a responder ao fim de 45 s")
+            guard !Task.isCancelled, gen == self.generation, self.info == nil, self.error == nil else { return }
+            self.leave("Sem peers a responder ao fim de 45 s", orFail: nil)
         }
     }
 
@@ -251,6 +240,24 @@ final class PlayerModel {
         return message
     }
 
+    private func note(_ text: String, seconds: Double = 12) {
+        switchNote = text
+        noteTask?.cancel()
+        noteTask = Task {
+            try? await Task.sleep(for: .seconds(seconds))
+            if !Task.isCancelled { self.switchNote = nil }
+        }
+    }
+
+    /// Another release of the same film runs seconds apart: the measured
+    /// subtitle shift belongs to the file it was measured on.
+    private func forgetSync() {
+        autoOffset = 0
+        syncNote = nil
+        syncTask?.cancel()
+        applyDelay()
+    }
+
     /// Go to the next source at the same second.
     func switchSource(_ why: String) {
         guard hasReserve else { return }
@@ -258,12 +265,8 @@ final class PlayerModel {
         persist()
         sourceIdx += 1
         let label = current?.label ?? ""
-        switchNote = "\(why): a passar para \(label.isEmpty ? "a fonte seguinte" : label)"
-        noteTask?.cancel()
-        noteTask = Task {
-            try? await Task.sleep(for: .seconds(12))
-            if !Task.isCancelled { self.switchNote = nil }
-        }
+        note("\(why): a passar para \(label.isEmpty ? "a fonte seguinte" : label)")
+        forgetSync()
         begin(startAt: at)
     }
 
@@ -273,7 +276,51 @@ final class PlayerModel {
         persist()
         sourceIdx = index
         switchNote = nil
+        forgetSync()
         begin(startAt: at)
+    }
+
+    /// This source is no good (dead, failed, too slow): the next reserve, and
+    /// with none left — a source picked by hand has none — look for fresh
+    /// ones now and carry on from the same second. `orFail` is what to say
+    /// when nothing can be found and the picture has nothing to show.
+    private func leave(_ why: String, orFail failure: String?) {
+        if hasReserve {
+            switchSource(why)
+            return
+        }
+        guard !findingSource else { return }
+        guard searches < 3, Date().timeIntervalSince(lastSearch) > 60 else {
+            if let failure, info == nil || !fileLoaded { error = failure }
+            return
+        }
+        findingSource = true
+        searches += 1
+        lastSearch = Date()
+        note("\(why): a procurar outra fonte…", seconds: 30)
+        let gen = generation
+        Task {
+            let tried = Set(self.sources.compactMap { Self.infoHash($0.magnet) })
+            let fresh = await self.app.moreSources(for: self.request, excluding: tried)
+            self.findingSource = false
+            guard !self.closed, gen == self.generation else { return }
+            if fresh.isEmpty {
+                if let failure, self.info == nil || !self.fileLoaded {
+                    self.error = failure
+                } else {
+                    self.note("\(why). Não encontrei outra fonte com seeds agora.")
+                }
+                return
+            }
+            self.request.sources.append(contentsOf: fresh)
+            self.switchSource(why)
+        }
+    }
+
+    /// The 40 hex characters that name a torrent, from its magnet link.
+    static func infoHash(_ magnet: String) -> String? {
+        guard let r = magnet.range(of: #"btih:[0-9a-fA-F]{40}"#, options: .regularExpression) else { return nil }
+        return String(magnet[r].dropFirst(5)).lowercased()
     }
 
     /// Another title in the same player (next episode).
@@ -297,30 +344,24 @@ final class PlayerModel {
             self.statusBusy = false
             guard gen == self.generation, !self.closed, let s else { return }
             self.status = s
-            self.judgeSpeed(s)
+            self.judge(s)
         }
     }
 
-    /// Bytes per second the film needs: size over length (a guess when unknown).
-    static func neededRate(fileSize: Double, duration: Double, kind: WatchKind) -> Double {
-        let d = duration > 0 ? duration : (kind == .episode ? 45 * 60 : 110 * 60)
-        return fileSize / d
-    }
-
-    /// Too slow for this film's bitrate, with little buffered: the next source.
-    private func judgeSpeed(_ s: StreamStatus) {
-        guard let info, hasReserve else { return }
-        let now = Date()
-        samples.append((now, s.progressBytes))
-        samples.removeAll { now.timeIntervalSince($0.t) > Self.slowWindow + 2 }
-        guard now.timeIntervalSince(sourceStarted) >= Self.slowGrace, let first = samples.first else { return }
-        let span = now.timeIntervalSince(first.t)
-        guard span >= Self.slowWindow * 0.75 else { return }
-        let speed = (s.progressBytes - first.bytes) / span
-        let need = Self.neededRate(fileSize: info.fileSize, duration: duration, kind: request.kind)
-        let complete = s.totalBytes > 0 && s.progressBytes >= s.totalBytes * 0.98
-        if !complete, speed < need * Self.slowFactor, cacheSeconds < Self.aheadOk {
-            switchSource("Fonte lenta (\(Fmt.speed(speed / 1_048_576)); este ficheiro precisa de ~\(Fmt.speed(need / 1_048_576)))")
+    /// Is this source still worth keeping? (rules and numbers: StreamWatch)
+    private func judge(_ s: StreamStatus) {
+        guard let info, !findingSource else { return }
+        let verdict = watch.feed(now: ProcessInfo.processInfo.systemUptime, progressBytes: s.progressBytes, totalBytes: s.totalBytes,
+                                 ahead: cacheSeconds, fileSize: info.fileSize, duration: duration, episode: request.kind == .episode)
+        switch verdict {
+        case .slow(let speed, let need):
+            // a source chosen by hand is only left when it dies
+            guard !request.manual else { return }
+            leave("Fonte lenta (\(Fmt.speed(speed / 1_048_576)); este ficheiro precisa de ~\(Fmt.speed(need / 1_048_576)))", orFail: nil)
+        case .dead:
+            leave("Esta fonte ficou sem ninguém a partilhar", orFail: nil)
+        case nil:
+            break
         }
     }
 
@@ -763,7 +804,7 @@ final class PlayerModel {
     }
 
     func toggleFullscreen() {
-        (NSApp.keyWindow ?? NSApp.mainWindow ?? NSApp.windows.first { $0.isVisible })?.toggleFullScreen(nil)
+        app.mainWindow?.toggleFullScreen(nil)
     }
 
     private func observeFullscreen() {
@@ -813,8 +854,9 @@ final class PlayerModel {
     /// What mpv itself says (for the self-test).
     func diagnostics() -> [String: String] {
         var d: [String: String] = [:]
-        for name in ["sid", "sub-delay", "sub-margin-y", "track-list/count", "video-params/w", "video-params/h",
-                     "hwdec-current", "mute", "volume", "estimated-vf-fps", "frame-drop-count"] {
+        for name in ["sid", "sub-delay", "sub-margin-y", "sub-text", "track-list/count", "video-params/w", "video-params/h",
+                     "hwdec-current", "mute", "volume", "estimated-vf-fps", "frame-drop-count", "time-pos",
+                     "display-fps", "estimated-display-fps", "mistimed-frame-count", "vo-delayed-frame-count"] {
             d[name] = mpv?.getProperty(name) ?? "-"
         }
         return d

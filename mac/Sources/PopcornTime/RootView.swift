@@ -20,7 +20,6 @@ struct RootView: View {
                             }
                         }
                         .scrollContentBackground(.hidden)
-                        .toolbar(app.player == nil ? .automatic : .hidden, for: .windowToolbar)
                     }
             }
             .containerBackground(for: .window) { FrostedBackground() }
@@ -89,7 +88,6 @@ struct CatalogRoot: View {
         .navigationTitle("")
         .searchable(text: onMovies ? $movies.query : $series.query, placement: .toolbar,
                     prompt: onMovies ? "Filme, ator, realizador…" : "Procurar série…")
-        .toolbar(app.player == nil ? .automatic : .hidden, for: .windowToolbar)
         .toolbar {
             ToolbarItem(placement: .principal) {
                 Picker("Catálogo", selection: $app.tab) {

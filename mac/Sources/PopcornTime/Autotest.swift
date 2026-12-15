@@ -73,6 +73,14 @@ enum Autotest {
         return done()
     }
 
+    /// Ask the script that runs the test for a picture of the window now.
+    static func shot(_ name: String) async {
+        guard env["PT_SHOTS"] != nil else { return }
+        let visible = appModel.mainWindow?.occlusionState.contains(.visible) ?? false
+        mark("shot", ["name": name, "windowVisible": visible])
+        try? await Task.sleep(for: .seconds(2.5))
+    }
+
     static func hold() async {
         let seconds = Double(env["PT_HOLD"] ?? "") ?? 0
         if seconds > 0 {
@@ -163,6 +171,7 @@ enum Autotest {
         mark("playing", ["from": a, "to": p.time, "advanced": p.time - a, "paused": p.paused, "buffering": p.buffering,
                          "peers": p.status?.peers ?? -1, "mbps": p.status?.downloadMbps ?? -1, "ahead": p.cacheSeconds,
                          "mpv": p.diagnostics()])
+        await shot("a-tocar")
         // a subtitle handed to mpv (drawn by mpv on the frame it belongs to)
         if env["PT_SUB_FILE"] != nil {
             let file = FileManager.default.temporaryDirectory.appendingPathComponent("pt-autotest.srt")
@@ -190,7 +199,9 @@ enum Autotest {
         try? await Task.sleep(for: .seconds(1))
         let held = p.time
         try? await Task.sleep(for: .seconds(2))
-        mark("pause", ["held": abs(p.time - held) < 0.2, "paused": p.paused])
+        mark("pause", ["held": abs(p.time - held) < 0.2, "paused": p.paused, "toolbarHidden": app.mainWindow?.toolbar?.isVisible == false,
+                       "mpv": p.diagnostics()])
+        await shot("em-pausa")
         p.togglePause()
         await hold()
         // closing saves the place and drops the stream

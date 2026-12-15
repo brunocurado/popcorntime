@@ -26,6 +26,26 @@ fi
 
 "$BIN" > "$SCRATCH/saida.txt" 2>&1 &
 APP=$!
+# pictures the scenario asks for ("shot" marks), when PT_SHOTS=<folder> is set
+if [ -n "${PT_SHOTS:-}" ]; then
+  mkdir -p "$PT_SHOTS"
+  (
+    seen=0
+    while kill -0 $APP 2>/dev/null; do
+      n="$(grep -c '"what" : "shot"' "$REPORT" 2>/dev/null || echo 0)"
+      if [ "${n:-0}" -gt "$seen" ]; then
+        seen="$n"
+        read -r WIN NAME <<<"$(python3 -c "
+import json
+d=json.load(open('$REPORT')); s=[m for m in d['marks'] if m['what']=='shot']
+print(d.get('window',''), s[-1]['name'])" 2>/dev/null)"
+        sleep 0.8
+        [ -n "$WIN" ] && screencapture -x -o -l "$WIN" "$PT_SHOTS/$NAME.png" 2>>"$SCRATCH/captura.err"
+      fi
+      sleep 0.3
+    done
+  ) &
+fi
 # capture the window once the scenario says it is holding
 if [ "${PT_HOLD:-0}" != "0" ]; then
   for _ in $(seq 1 600); do
