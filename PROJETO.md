@@ -3,7 +3,7 @@
 ## Objetivo
 App de Mac para ver filmes e séries por streaming de torrents, sem biblioteca em disco: Filmes (YTS + fontes extra) e Séries (Cinemeta), leitor nativo mpv, legendas PT, cache que fica entre sessões dentro de um limite.
 
-## Estado (15-Dez-2026)
+## Estado (15-Dez-2026; instalada a `1e37dbf` desde 16-Dez 17:16)
 - **Decisão do Bruno (15-Dez):** sair do Tauri para app nativa SwiftUI com Liquid Glass (guia `~/projects/liquid-glass-macos-guide.md`); marcar vistos à mão e favoritos; fonte que seca a meio → continuar noutra.
 - **App nova:** `mac/` (SwiftUI) + `crates/popcorntime-engine` (o motor Rust atrás de uma porta local). Branch `nativo-swiftui`. Pacote: `mac/dist/Popcorn Time.app` (28 MB, bundle id `app.popcorntime.mac`), feito por `mac/build.sh`.
 - **App antiga (Tauri):** retirada a 15-Dez por ordem do Bruno. A app instalada e os dados dela foram para o Lixo (a biblioteca já estava importada: 14 progressos, 1 em Ver depois). O código saiu do branch `nativo-swiftui` no mesmo dia: `apps/`, `packages/`, os crates `popcorntime-tauri`, `-tauri-splash`, `-session`, `-settings`, `-error` e `-graphql-client` (só o Tauri os usava), as ferramentas de JS (pnpm, turbo, biome), os workflows de TS/Storybook/publicação e `scripts/`. Continua inteiro no branch `feat/mpv-player` (local e no GitHub).
@@ -107,16 +107,17 @@ Primeira noite com registo próprio (`app.2026-12-15.log`), Westworld S02E03:
   - Correção (`Pick.aheadOrder`, com teste): o adiantamento usa a melhor fonte que seja outro torrent e põe-na em primeiro para quando chegar a vez. Dois ficheiros no mesmo torrent (o mais limpo) fica por fazer: mexe no `ltstream.py`, no motor e na limpeza da cache, que apaga por torrent.
   - Por provar em uso real: só acontece com um episódio inteiro em disco. Ver `fetch-ahead … label=` no registo da próxima noite.
 
-## O episódio 5 visto pelo registo da app (16-Dez, 15:59–)
-- **Provado em uso real:** o acerto de legendas com resumo (`subtitle-sync result=shifted offset_s=-89.24 confidence=5.49`) e a troca de fonte (`leave-source` três vezes, depois uma procura nova).
-- **Dois defeitos novos, corrigidos em `db7251e` (construído em `mac/dist`, POR INSTALAR: o Bruno estava a ver o episódio):**
-  1. As legendas mostraram o texto do resumo durante os 95 s que o acerto demorou. Agora, uma legenda que abre com «Anteriormente em…» (`Vtt.opensWithRecap`) fica escondida até à primeira medida, com teto de 180 s (`subtitle-hold` / `subtitle-show` no registo).
-  2. O Play demorou 3 min 14 s: o motor respondeu aos 2,5 s só com três torrents de 3 a 6 seeds, porque o Torrentio chegou logo a seguir. Agora, se nenhuma das fontes a tocar tem 10 seeds ao vivo (`Pick.isThin`), a app pergunta outra vez com `patient: true` (o motor espera até 8 s) e volta a ordenar (`sources-second-look` no registo).
-- **Provado só em testes** (57 Swift em 11 suites; `popcorntime-yts-client` 23): falta correr `mac/tools/autoteste.sh episode tt0475784 Westworld 2 6 30` com `PT_SUBS=1` e `tools/auditoria/prova_app.py all` com a app do Bruno fechada, e depois instalar (`mac/build.sh --install`). Push por fazer (só com «avança»).
+## O episódio 5 visto pelo registo da app (16-Dez, 15:59–17:03)
+- **Provado em uso real:** o acerto de legendas com resumo (`subtitle-sync result=shifted offset_s=-89.24 confidence=5.49`), a troca de fonte (`leave-source` três vezes, depois uma procura nova) e o adiantamento a partir de outro torrent (`fetch-ahead title=ep:tt0475784:2:6 torrent=22e7b29f … 43 seeds`, com o RARBG `416d283a` a tocar; ficou em cache, 1,0 GB).
+- **Dois defeitos, corrigidos em `db7251e` e instalados a 16-Dez 17:16 (versão `1e37dbf`; a anterior, `02eb950`, em `mac/dist/anterior/`):**
+  1. As legendas mostraram o texto do resumo durante os 95 s que o acerto demorou. Agora, uma legenda que abre com «Anteriormente em…» (`Vtt.opensWithRecap`) fica escondida até à primeira medida, com teto de 180 s. Visto no S02E06 real (RARBG, em fundo): `subtitle-hold why="opens with a recap"` ao abrir, `subtitle-sync result=shifted offset_s=-37.53 confidence=7.06` e `subtitle-show why=shifted after_s=75.03`.
+  2. O Play demorou 3 min 14 s: o motor respondeu aos 2,5 s só com três torrents de 3 a 6 seeds. Agora, se nenhuma das fontes a tocar tem 10 seeds ao vivo (`Pick.isThin`), a app pergunta outra vez com `patient: true` (o motor espera até 8 s) e volta a ordenar. Medido com `tools/auditoria/sonda_paciencia.py tt0475784 Westworld 2 5 4`: em 3 de 4 arranques a frio a resposta rápida (2,5 s) veio sem um dos sítios (84 fontes) e a paciente trouxe-os todos (88) em 2,9 a 5,0 s. O caminho inteiro na app visto com `PT_SECOND_LOOK=1` (`sources-second-look … took_s=9.56`): quando um sítio não responde, a segunda pergunta custa os 8 s inteiros.
+- **Por ver em uso real:** as duas correções numa noite do Bruno (`subtitle-hold`/`subtitle-show` e, se a primeira resposta vier fraca, `sources-second-look` no registo).
+- Baterias a 16-Dez: 57 testes Swift em 11 suites; `popcorntime-yts-client` 23; `prova_app.py all` tudo PASS (com `/opt/homebrew/bin/python3`, que é o que tem o libtorrent; o `python3` do pyenv não tem).
 
 ## Por fazer / por provar
 Estado a 15-Dez, 22:55: instalada a `02eb950`; o branch `nativo-swiftui` está no fork (`origin`) até ao último commit. Nada a meio.
-1. **Por provar em uso real** (passaram em teste ou no enxame local, `tools/auditoria/prova_app.py all`): o acerto de legendas com resumo no episódio 5 visto pelo Bruno (medido no ficheiro real, falta a noite dele: `subtitle-sync result=shifted offset_s≈-89`); o adiantamento a partir de outro torrent quando toca um pack (`fetch-ahead … label=`); a troca de fonte quando os seeds secam (`leave-source`); a prateleira «Episódios novos» com um episódio verdadeiro.
+1. **Por provar em uso real**: a prateleira «Episódios novos» com um episódio verdadeiro; as duas correções de 16-Dez (ver a secção acima). Já provados em uso a 16-Dez: o acerto de legendas com resumo, a troca de fonte e o adiantamento a partir de outro torrent.
 2. **Arranque de 12 a 40 s com peças de 8–16 MB:** é o tempo de chegarem uma ou duas peças inteiras. Ideia por medir: servir os blocos já chegados de uma peça ainda por verificar (`get_download_queue()` no `ltstream.py`). Mexe na parte mais delicada; não foi feita.
 3. **Dois ficheiros do mesmo torrent** (adiantar o episódio seguinte dentro do pack que está a tocar): ver a secção do episódio 4.
 4. **Esperas a meio do filme (5–9 s):** nos episódios 3 e 4 e nas medições de hoje não apareceram. Ler `~/Library/Logs/app.popcorntime.mac/app.<data>.log` se voltarem.
