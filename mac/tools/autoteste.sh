@@ -3,6 +3,7 @@
 #   tools/autoteste.sh ui   [none|movie|series|marks]   [segundos-em-espera]
 #   tools/autoteste.sh play <magnet> <imdb> [segundos-em-espera]
 #   tools/autoteste.sh episode <imdb> <série> <temporada> <episódio> [segundos-a-ver]   (um episódio real; PT_SUBS=1 para ir buscar legendas e ver o acerto)
+#     PT_SECOND_LOOK=1 força a segunda pergunta às fontes (a paciente), que só acontece sozinha quando a primeira resposta vem fraca
 # Data goes to a scratch folder that is removed at the end. Prints the report
 # (JSON) and, when a hold is asked, captures the window half-way to
 # $PT_SHOT (default: <scratch>/janela.png, copied to ./capturas/ when CAPTURAS=1).

@@ -347,7 +347,8 @@ final class AppModel {
     /// at 2.5 s once anything is in). Ask once more, this time waiting for them.
     private func secondLook(_ ranked: [Candidate], episode ref: EpisodeRef? = nil, title: String,
                             again: () async -> [Candidate]) async -> [Candidate] {
-        guard Pick.isThin(ranked) else { return ranked }
+        // PT_SECOND_LOOK: the self-test asks for it on a healthy title, to see the whole path at work
+        guard Pick.isThin(ranked) || ProcessInfo.processInfo.environment["PT_SECOND_LOOK"] != nil else { return ranked }
         let asked = Date()
         let more = await again()
         let all = Pick.merged(ranked, more)
