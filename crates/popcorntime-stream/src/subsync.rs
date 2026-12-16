@@ -20,6 +20,14 @@ const HOP: usize = 80;
 const FRAME_S: f64 = HOP as f64 / RATE as f64;
 /// how far a subtitle may be off
 pub const MAX_SHIFT_S: f64 = 15.0;
+/// How far it may be off when the two are cut differently: a subtitle that
+/// opens with the "previously on" recap, on a file that has none (or the
+/// reverse). Measured on Westworld S02E04 (RARBG BluRay): every subtitle on
+/// offer ran 79 s late, the search stopped at 15 s and gave up.
+pub const WIDE_SHIFT_S: f64 = 150.0;
+/// A search ten times as wide has ten times the chances of a peak by
+/// accident: ask more of it.
+pub const WIDE_MIN_CONFIDENCE: f64 = 4.5;
 /// audio analysed per window
 pub const WINDOW_S: f64 = 300.0;
 /// below this the best fit is not clearly better than chance: don't move
@@ -100,10 +108,15 @@ fn centred(v: &mut [f32]) -> f32 {
 /// Fit score for every shift in ±MAX_SHIFT_S (index K = no shift), for the
 /// audio feature of a window starting at `from` seconds.
 pub fn fit_curve(feature: &[f32], cues: &[Span], from: f64) -> Vec<f64> {
-  let k = (MAX_SHIFT_S / FRAME_S).round() as usize;
+  fit_curve_within(feature, cues, from, MAX_SHIFT_S)
+}
+
+/// The same, for every shift in ±`max_shift` seconds.
+pub fn fit_curve_within(feature: &[f32], cues: &[Span], from: f64, max_shift: f64) -> Vec<f64> {
+  let k = (max_shift / FRAME_S).round() as usize;
   let len = feature.len();
   let mut a = feature.to_vec();
-  let mut c = cue_mask(cues, from - MAX_SHIFT_S, len + 2 * k);
+  let mut c = cue_mask(cues, from - max_shift, len + 2 * k);
   let (na, nc) = (centred(&mut a), centred(&mut c));
   let norm = (na * nc).max(1e-9) as f64;
   (0..=2 * k)
@@ -179,9 +192,26 @@ pub fn usable_window(samples: usize, secs: f64, ffmpeg_errors: &str) -> bool {
     || (ffmpeg_errors.is_empty() && samples as f64 >= 60.0 * RATE as f64)
 }
 
-/// Fit `cues` to the speech of `url`, one WINDOW_S window per start.
+/// The fit to go by: the near one when it is clear; otherwise the wide one,
+/// when that is clear by its own (higher) floor and lies outside the near
+/// search. Else the near one, unsure as it is.
+pub fn choose(near: Fit, wide: Option<Fit>) -> Fit {
+  match wide {
+    Some(w)
+      if near.confidence < MIN_CONFIDENCE
+        && w.confidence >= WIDE_MIN_CONFIDENCE
+        && w.offset.abs() >= MAX_SHIFT_S =>
+    {
+      w
+    }
+    _ => near,
+  }
+}
+
+/// Fit `cues` to the speech of `url`, one WINDOW_S window per start. Looks
+/// within ±MAX_SHIFT_S first, and within ±WIDE_SHIFT_S when that says nothing.
 pub async fn sync(url: &str, cues: &[Span], starts: &[f64]) -> Result<Fit> {
-  let mut curves = Vec::new();
+  let mut windows: Vec<(Vec<f32>, f64)> = Vec::new();
   for &s in starts {
     let (audio, errors) = read_audio(url, s, WINDOW_S).await?;
     if !errors.is_empty() {
@@ -200,9 +230,38 @@ pub async fn sync(url: &str, cues: &[Span], starts: &[f64]) -> Result<Fit> {
     if feature.len() < (60.0 / FRAME_S) as usize {
       continue;
     }
-    curves.push(fit_curve(&feature, cues, s.max(0.0)));
+    windows.push((feature, s.max(0.0)));
   }
-  best_fit(&curves).context("not enough audio to line the subtitle up")
+  let curves: Vec<_> = windows
+    .iter()
+    .map(|(f, s)| fit_curve(f, cues, *s))
+    .collect();
+  let near = best_fit(&curves).context("not enough audio to line the subtitle up")?;
+  if near.confidence >= MIN_CONFIDENCE {
+    return Ok(near);
+  }
+  // a second or two of arithmetic: off the async threads
+  let all = cues.to_vec();
+  let wide = tokio::task::spawn_blocking(move || {
+    let curves: Vec<_> = windows
+      .iter()
+      .map(|(f, s)| fit_curve_within(f, &all, *s, WIDE_SHIFT_S))
+      .collect();
+    best_fit(&curves)
+  })
+  .await
+  .ok()
+  .flatten();
+  if let Some(w) = wide {
+    tracing::info!(
+      offset = w.offset,
+      confidence = w.confidence,
+      near_offset = near.offset,
+      near_confidence = near.confidence,
+      "subtitle sync: wide search"
+    );
+  }
+  Ok(choose(near, wide))
 }
 
 #[cfg(test)]
@@ -327,6 +386,62 @@ mod tests {
     // short but clean: the film just ends there
     assert!(usable_window(short, WINDOW_S, ""));
     assert!(!usable_window(30 * RATE as usize, WINDOW_S, ""));
+  }
+
+  #[test]
+  fn finds_a_subtitle_that_opens_with_a_recap_the_file_does_not_have() {
+    let speech = dialogue();
+    let audio = synthetic(&speech);
+    let feature = speech_feature(&audio);
+    // 79 s of "previously on" before the episode's own lines
+    let late = shifted(&speech, 79.05);
+    let near = best_fit(&[fit_curve(&feature, &late, 0.0)]).unwrap();
+    assert_eq!(near.shift(), None, "out of the near search: {near:?}");
+    let wide = best_fit(&[fit_curve_within(&feature, &late, 0.0, WIDE_SHIFT_S)]).unwrap();
+    let fit = choose(near, Some(wide));
+    assert!((fit.offset + 79.05).abs() < 0.05, "{fit:?}");
+    assert_eq!(fit.shift(), Some(fit.offset));
+  }
+
+  #[test]
+  fn the_wide_search_does_not_overrule_a_clear_near_fit_nor_invent_one() {
+    let clear = Fit {
+      offset: -2.6,
+      confidence: 6.0,
+    };
+    let far = Fit {
+      offset: -79.0,
+      confidence: 9.0,
+    };
+    assert_eq!(choose(clear, Some(far)), clear);
+    let unsure = Fit {
+      offset: -14.8,
+      confidence: 2.7,
+    };
+    assert_eq!(choose(unsure, Some(far)), far);
+    // not clear enough for a search that wide
+    assert_eq!(
+      choose(
+        unsure,
+        Some(Fit {
+          offset: -79.0,
+          confidence: 4.0
+        })
+      ),
+      unsure
+    );
+    // inside the near search's own ground: that one's verdict stands
+    assert_eq!(
+      choose(
+        unsure,
+        Some(Fit {
+          offset: -3.0,
+          confidence: 9.0
+        })
+      ),
+      unsure
+    );
+    assert_eq!(choose(unsure, None), unsure);
   }
 
   #[test]

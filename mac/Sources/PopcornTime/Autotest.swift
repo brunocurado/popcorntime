@@ -415,7 +415,8 @@ enum Autotest {
         }
         mark("watched", ["for_s": watch, "advanced_s": p.time - t0, "still_s": still, "longest_still_s": longest, "stops": stops,
                          "mb_in": mb(p.status?.progressBytes), "peers": p.status?.peers ?? -1, "ahead_s": p.cacheSeconds,
-                         "source": (p.current?.label ?? ""), "note": p.switchNote ?? ""])
+                         "source": (p.current?.label ?? ""), "note": p.switchNote ?? "",
+                         "subtitle": p.subId, "subtitle_shift_s": p.autoOffset, "subtitle_note": p.syncNote ?? "", "mpv": p.diagnostics()])
         app.closePlayer()
         try? await Task.sleep(for: .seconds(2))
     }

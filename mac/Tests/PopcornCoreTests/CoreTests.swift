@@ -161,6 +161,28 @@ private func entry(_ key: String = "movie:tt1", kind: WatchKind = .movie, imdb: 
     }
 }
 
+@Suite struct AheadTests {
+    private let pack = PlaySource(magnet: "magnet:?xt=urn:btih:416D283A7B1F5AA9346F684446899213E577BEA4&dn=Show.S02", hint: FileHint(fileIdx: 25), label: "pack")
+    private let single = PlaySource(magnet: "magnet:?xt=urn:btih:1111111111111111111111111111111111111111&dn=Show.S02E05", label: "single")
+    private let other = PlaySource(magnet: "magnet:?xt=urn:btih:2222222222222222222222222222222222222222&dn=Show.S02E05.b", label: "other")
+
+    @Test func theNextEpisodeOfASeasonPackIsFetchedFromAnotherTorrent() {
+        // Westworld S02E04 playing from the season pack: S02E05's best source is that same torrent
+        let order = Pick.aheadOrder([pack, single, other], playing: "416d283a7b1f5aa9346f684446899213e577bea4")
+        #expect(order?.map(\.label) == ["single", "pack", "other"])
+    }
+
+    @Test func anotherTorrentPlayingLeavesTheOrderAlone() {
+        #expect(Pick.aheadOrder([pack, single], playing: "9f234a83ffffffffffffffffffffffffffffffff")?.map(\.label) == ["pack", "single"])
+        #expect(Pick.aheadOrder([pack, single], playing: "")?.map(\.label) == ["pack", "single"])
+    }
+
+    @Test func nothingToFetchWhenThePackPlayingIsAllThereIs() {
+        #expect(Pick.aheadOrder([pack], playing: "416d283a7b1f5aa9346f684446899213e577bea4") == nil)
+        #expect(Pick.aheadOrder([], playing: "") == nil)
+    }
+}
+
 @Suite struct LibraryTests {
     @Test func resumesOnlyBetweenOneMinuteAnd92Percent() {
         var lib = LibraryState()

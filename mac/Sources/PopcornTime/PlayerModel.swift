@@ -341,11 +341,7 @@ final class PlayerModel {
         }
     }
 
-    /// The 40 hex characters that name a torrent, from its magnet link.
-    static func infoHash(_ magnet: String) -> String? {
-        guard let r = magnet.range(of: #"btih:[0-9a-fA-F]{40}"#, options: .regularExpression) else { return nil }
-        return String(magnet[r].dropFirst(5)).lowercased()
-    }
+    static func infoHash(_ magnet: String) -> String? { Pick.infoHash(magnet) }
 
     /// Another title in the same player (next episode).
     func replace(_ request: PlayRequest) {
@@ -382,13 +378,22 @@ final class PlayerModel {
         guard app.ahead?.key != nextKey else { return }
         Task { [app] in
             do {
-                let req = try await app.request(show: n.show.summary, episode: n.episode)
-                guard !self.closed, let source = req.sources.first else { return }
+                var req = try await app.request(show: n.show.summary, episode: n.episode)
+                guard !self.closed else { return }
+                // A season pack holds the next episode in the torrent that is
+                // playing, and the engine fetches one file per torrent: take the
+                // best source that is another torrent, and put it first.
+                guard let order = Pick.aheadOrder(req.sources, playing: self.info?.key ?? ""), let source = order.first else {
+                    AppLog.write("fetch-ahead-failed", ["title": nextKey, "why": "its only source is the torrent that is playing"])
+                    return
+                }
+                req.sources = order
                 let a = try await app.engine.streamPrefetch(magnet: source.magnet, hint: source.hint)
                 guard !self.closed else { return }
                 app.ahead = AheadTitle(key: nextKey, id: a.key, request: req)
                 app.cache.record(req, source: source, id: a.key)
-                AppLog.write("fetch-ahead", ["title": nextKey, "torrent": AppLog.short(a.key), "file": a.fileName, "mb": (a.fileSize / 1_048_576).rounded()])
+                AppLog.write("fetch-ahead", ["title": nextKey, "torrent": AppLog.short(a.key), "file": a.fileName, "mb": (a.fileSize / 1_048_576).rounded(),
+                                             "label": source.label])
             } catch {
                 AppLog.write("fetch-ahead-failed", ["title": nextKey, "why": error.localizedDescription])
             }

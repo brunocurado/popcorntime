@@ -98,10 +98,20 @@ Primeira noite com registo próprio (`app.2026-12-15.log`), Westworld S02E03:
 - Visto durante 60 s na 1.ª escolha: 0 paragens, 286 s adiantados no fim. Durante 20 s na 2.ª: 1 paragem de 1,5 s.
 - Os torrents de episódio único também têm peças de 8 e 16 MB (não 1–2 MB como se supunha): o que os faz abrir mais depressa é o ficheiro começar no início de uma peça e o mkv pedir pouco do fim. Com 2–3 amostras por fonte a diferença para o pack da temporada não chega para mexer outra vez nas penalizações.
 
+## O episódio 4 visto pelo registo da app (15-Dez, 20:57–22:16)
+- **Abriu do disco em 1,26 s** (0 MB da rede): tinha sido adiantado durante o episódio 3, a app foi fechada e reinstalada pelo meio. É a prova em uso real do «episódio seguinte pronto» e da retoma a partir do disco num ficheiro de 1,1 GB. Sem trocas de fonte; ao fechar, o visto saiu do disco (`cache-tidy mb=1144`).
+- **Legendas 79 s atrasadas, todas as oferecidas.** Começam com o resumo «Anteriormente em Westworld…» e o ficheiro (BluRay) não o tem. O acerto só procurava ±15 s: batia no limite (−14,8 s, confiança 1,7–2,8) e não aplicava nada. O Bruno viu o episódio com um .srt acertado à mão (−79,05 s, medido contra o som do ficheiro em três pontos).
+  - Correção (`subsync.rs`): quando a procura de ±15 s não é clara, uma segunda de ±150 s, com fasquia mais alta (confiança ≥ 4,5) e só aceite fora dos ±15 s.
+  - Medido no S02E05 real, que tem o mesmo problema (`tools/auditoria/prova_legenda.py tt0475784 Westworld 2 5 S02.1080p.BluRay.x265-RARBG`): quatro legendas (2 PT, 1 BR, 1 EN) dão −88,9 a −90,7 s com confiança 4,6–5,8 logo na 1.ª janela e 5,3–7,3 com duas; a legenda de outro episódio dá 2,2–2,3 e fica quieta. Na app, em fundo (`PT_SUBS=1 mac/tools/autoteste.sh episode … 2 5 30`): «legendas acertadas −89,2 s» nos primeiros 30 s, `sub-delay` do mpv a −89,24.
+- **O episódio 5 não foi adiantado** (`fetch-ahead-failed why="that torrent is the one playing"`): num pack de temporada o episódio seguinte está no torrent que já toca, e o motor só trata um ficheiro por torrent.
+  - Correção (`Pick.aheadOrder`, com teste): o adiantamento usa a melhor fonte que seja outro torrent e põe-na em primeiro para quando chegar a vez. Dois ficheiros no mesmo torrent (o mais limpo) fica por fazer: mexe no `ltstream.py`, no motor e na limpeza da cache, que apaga por torrent.
+  - Por provar em uso real: só acontece com um episódio inteiro em disco. Ver `fetch-ahead … label=` no registo da próxima noite.
+
 ## Por fazer / por provar
 1. **Push do branch para o fork** (`origin`, `nativo-swiftui`): nunca foi enviado. Precisa do «avança» do Bruno.
 2. **Arranque de 12 a 40 s com peças de 8–16 MB:** é o tempo de chegarem uma ou duas peças inteiras. Ideia por medir: servir os blocos já chegados de uma peça ainda por verificar (`get_download_queue()` no `ltstream.py`). Mexe na parte mais delicada; não foi feita.
-3. **Por provar em uso real** (só passaram no enxame local, `tools/auditoria/prova_app.py all`): troca de fonte quando os seeds secam; retoma a partir do disco num episódio de 1 GB; a prateleira «Episódios novos» com um episódio verdadeiro.
+3. **Por provar em uso real** (só passaram no enxame local, `tools/auditoria/prova_app.py all`, ou em teste): troca de fonte quando os seeds secam; o adiantamento a partir de outro torrent quando toca um pack; a prateleira «Episódios novos» com um episódio verdadeiro.
+6. **Dois ficheiros do mesmo torrent** (adiantar o episódio seguinte dentro do pack que está a tocar): ver a secção do episódio 4.
 4. **Esperas a meio do filme (5–9 s):** nas medições de hoje não apareceram (ver acima), mas foram minutos, não um filme inteiro. Ler `~/Library/Logs/app.popcorntime.mac/app.<data>.log`.
 5. **O Bruno ver:** o fundo novo dos filmes, a lista sem cinema indiano, o vidro sobre o filme e as legendas.
 

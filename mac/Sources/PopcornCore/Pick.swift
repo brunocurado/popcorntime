@@ -128,6 +128,22 @@ public enum Pick {
     public static let seasonPackPenalty = 1.0
     public static let seriesPackPenalty = 3.0
 
+    /// The 40 hex characters that name a torrent, from its magnet link.
+    public static func infoHash(_ magnet: String) -> String? {
+        guard let r = magnet.range(of: #"btih:[0-9a-fA-F]{40}"#, options: .regularExpression) else { return nil }
+        return String(magnet[r].dropFirst(5)).lowercased()
+    }
+
+    /// The sources of the next episode, in the order to fetch it ahead: the
+    /// best one that is not the torrent now playing goes first (a season pack
+    /// holds the next episode too, and the engine fetches one file per
+    /// torrent). Nil when the torrent playing is all there is.
+    public static func aheadOrder(_ sources: [PlaySource], playing: String) -> [PlaySource]? {
+        let now = playing.lowercased()
+        guard let first = sources.first(where: { infoHash($0.magnet) != now }) else { return nil }
+        return [first] + sources.filter { $0 != first }
+    }
+
     public static func episodeTag(_ season: Int, _ episode: Int) -> String {
         String(format: "S%02dE%02d", season, episode)
     }
