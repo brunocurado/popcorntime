@@ -90,6 +90,16 @@ finally:
         eng.wait(8)
     except Exception:  # noqa: BLE001
         eng.kill()
+    # the torrent helper is the engine's child and takes a moment to go: wait
+    # for it (it holds files in the scratch folder), then insist
+    mine = ["pgrep", "-f", str(SCRATCH)]
+    for _ in range(40):
+        if not subprocess.run(mine, capture_output=True).stdout.strip():
+            break
+        time.sleep(0.25)
+    else:
+        subprocess.run(["pkill", "-f", str(SCRATCH)])
+        time.sleep(0.5)
     log.close()
     wide = [l for l in (SCRATCH / "motor.txt").read_text().splitlines() if "wide search" in l]
     print("--- procura larga, como o motor a registou:")
