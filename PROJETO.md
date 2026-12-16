@@ -108,15 +108,15 @@ Primeira noite com registo próprio (`app.2026-12-15.log`), Westworld S02E03:
   - Por provar em uso real: só acontece com um episódio inteiro em disco. Ver `fetch-ahead … label=` no registo da próxima noite.
 
 ## Por fazer / por provar
-1. **Push do branch para o fork** (`origin`, `nativo-swiftui`): nunca foi enviado. Precisa do «avança» do Bruno.
+Estado a 15-Dez, 22:55: instalada a `02eb950`; o branch `nativo-swiftui` está no fork (`origin`) até ao último commit. Nada a meio.
+1. **Por provar em uso real** (passaram em teste ou no enxame local, `tools/auditoria/prova_app.py all`): o acerto de legendas com resumo no episódio 5 visto pelo Bruno (medido no ficheiro real, falta a noite dele: `subtitle-sync result=shifted offset_s≈-89`); o adiantamento a partir de outro torrent quando toca um pack (`fetch-ahead … label=`); a troca de fonte quando os seeds secam (`leave-source`); a prateleira «Episódios novos» com um episódio verdadeiro.
 2. **Arranque de 12 a 40 s com peças de 8–16 MB:** é o tempo de chegarem uma ou duas peças inteiras. Ideia por medir: servir os blocos já chegados de uma peça ainda por verificar (`get_download_queue()` no `ltstream.py`). Mexe na parte mais delicada; não foi feita.
-3. **Por provar em uso real** (só passaram no enxame local, `tools/auditoria/prova_app.py all`, ou em teste): troca de fonte quando os seeds secam; o adiantamento a partir de outro torrent quando toca um pack; a prateleira «Episódios novos» com um episódio verdadeiro.
-6. **Dois ficheiros do mesmo torrent** (adiantar o episódio seguinte dentro do pack que está a tocar): ver a secção do episódio 4.
-4. **Esperas a meio do filme (5–9 s):** nas medições de hoje não apareceram (ver acima), mas foram minutos, não um filme inteiro. Ler `~/Library/Logs/app.popcorntime.mac/app.<data>.log`.
-5. **O Bruno ver:** o fundo novo dos filmes, a lista sem cinema indiano, o vidro sobre o filme e as legendas.
+3. **Dois ficheiros do mesmo torrent** (adiantar o episódio seguinte dentro do pack que está a tocar): ver a secção do episódio 4.
+4. **Esperas a meio do filme (5–9 s):** nos episódios 3 e 4 e nas medições de hoje não apareceram. Ler `~/Library/Logs/app.popcorntime.mac/app.<data>.log` se voltarem.
+5. **O Bruno ver:** o fundo novo dos filmes e a lista sem cinema indiano.
 
 ## Como retomar sem contexto
-- Compilar e instalar: `mac/build.sh --install` (com a app fechada). Instalada: `db810a3`; a anterior (`5a97a43`) está em `mac/dist/anterior/`.
+- Compilar e instalar: `mac/build.sh --install` (com a app fechada). Instalada: `02eb950`; a anterior (`db810a3`) está em `mac/dist/anterior/`.
 - Testes: `cd mac && swift test`; `cargo test --workspace`; `tools/auditoria/prova_cache.py`; `tools/auditoria/prova_app.py all` (enxame local, sem internet).
 - Um episódio real em fundo: `mac/tools/autoteste.sh episode <imdb> <série> <t> <e> <segundos>` (`PT_SOURCE=2` começa na 2.ª escolha). Não correr com a app do Bruno a fazer stream.
 - Registos da app: `~/Library/Logs/app.popcorntime.mac/app.<data>.log` (uma linha por acontecimento: `play`, `stream … piece_kb`, `file-open after_s`, `leave-source`, `fetch-ahead`, `cache-tidy`) e `motor.<data>.log`.
