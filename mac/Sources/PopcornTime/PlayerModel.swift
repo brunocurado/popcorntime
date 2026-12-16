@@ -17,6 +17,8 @@ final class PlayerModel {
     /// subtitle sync: seconds of audio per window, windows at most, confidence floor (matches subsync.rs)
     static let syncWindow: Double = 300
     static let syncMaxWindows = 3
+    /// A subtitle held back for the sync shows anyway after this long.
+    static let holdSeconds: Double = 180
     static let syncConfidence: Double = 3
     static let offsetStep = 0.5
     static let hideControlsAfter: Double = 3
@@ -67,6 +69,8 @@ final class PlayerModel {
     private(set) var offset: Double = 0
     private(set) var autoOffset: Double = 0
     private(set) var syncNote: String?
+    /// the subtitle is kept off the picture until the sync has measured it
+    private(set) var subsHeld = false
     private(set) var translation: TranslationProgress?
     private(set) var translateNote: String?
 
@@ -100,6 +104,8 @@ final class PlayerModel {
     @ObservationIgnored private var aheadAsked = ""
     /// the torrent the subtitle shift in use was measured on ("" = not measured)
     @ObservationIgnored private var syncedFor = ""
+    @ObservationIgnored private var holdTask: Task<Void, Never>?
+    @ObservationIgnored private var heldSince = Date()
     @ObservationIgnored private var began = Date()
     @ObservationIgnored private var streamTask: Task<Void, Never>?
     @ObservationIgnored private var subsTask: Task<Void, Never>?
@@ -275,6 +281,7 @@ final class PlayerModel {
         syncedFor = ""
         syncNote = nil
         syncTask?.cancel()
+        hold(false, why: "source changed")
         applyDelay()
     }
 
@@ -644,6 +651,7 @@ final class PlayerModel {
         offset = 0
         autoOffset = 0
         syncNote = nil
+        hold(false, why: "new title")
         setSubtitle(nil, owner: "")
         fetchTask?.cancel()
         translateTask?.cancel()
@@ -731,6 +739,7 @@ final class PlayerModel {
         autoOffset = 0
         syncedFor = ""
         syncNote = nil
+        hold(false, why: "subtitle changed")
         subError = nil
         translateNote = nil
         translation = nil
@@ -871,6 +880,30 @@ final class PlayerModel {
         _ = mpv?.setProperty("sub-margin-y", to: String(margin))
     }
 
+    /// Keep the subtitle off the picture (or let it back). A subtitle that
+    /// opens with a recap sits a recap's length away from a file cut without
+    /// one, and the measure takes as long as the first minutes take to arrive
+    /// (95 s on 16-Dec-2026): until then it would show the wrong lines.
+    private func hold(_ on: Bool, why: String) {
+        guard on != subsHeld else { return }
+        subsHeld = on
+        holdTask?.cancel()
+        _ = mpv?.setProperty("sub-visibility", to: on ? "no" : "yes")
+        if on {
+            heldSince = Date()
+            AppLog.write("subtitle-hold", ["why": why])
+            note("Legendas com resumo: ficam escondidas até acertarem pelo som deste ficheiro", seconds: 10)
+            holdTask = Task {
+                try? await Task.sleep(for: .seconds(Self.holdSeconds))
+                if !Task.isCancelled { self.hold(false, why: "waited long enough") }
+            }
+        } else {
+            AppLog.write("subtitle-show", ["why": why, "after_s": Date().timeIntervalSince(heldSince)])
+            if why == "shifted" { note("Legendas acertadas: já aparecem", seconds: 6) }
+            if why == "waited long enough" { note("Sem medida ao fim de 3 min: as legendas aparecem; ajusta com [ e ]", seconds: 10) }
+        }
+    }
+
     /// Line the subtitle up with the file's own speech: subtitles are timed
     /// for one release, and another release of the same film runs seconds
     /// apart. Five minutes from where playback starts; when that isn't
@@ -881,18 +914,22 @@ final class PlayerModel {
         let torrent = info.key ?? ""
         // already measured on this very file (kept from last time)
         if !torrent.isEmpty, syncedFor == torrent { return }
+        if Vtt.opensWithRecap(Vtt.parse(text)) { hold(true, why: "opens with a recap") }
         let owner = subOwner
         let from = max(0, currentStart.rounded(.down))
         let url = info.url
         syncTask = Task { [engine = app.engine] in
             var windows = 1
             while !Task.isCancelled, windows <= Self.syncMaxWindows {
-                self.syncNote = "a sincronizar legendas…"
+                self.syncNote = self.subsHeld ? "legendas escondidas até acertarem pelo som…" : "a sincronizar legendas…"
                 let cues = Vtt.parse(self.subText ?? text)
                 let starts = (0..<windows).map { from + Self.syncWindow * Double($0) }
                 let asked = Date()
                 guard let fit = try? await engine.subtitleSync(url: url, cues: cues, starts: starts) else {
-                    if !Task.isCancelled, self.subOwner == owner { self.syncNote = nil }
+                    if !Task.isCancelled, self.subOwner == owner {
+                        self.syncNote = nil
+                        self.hold(false, why: "sync failed")
+                    }
                     AppLog.write("subtitle-sync", ["result": "error", "windows": windows, "took_s": Date().timeIntervalSince(asked)])
                     return
                 }
@@ -900,6 +937,14 @@ final class PlayerModel {
                 AppLog.write("subtitle-sync", ["result": fit.shift != nil ? "shifted" : (fit.confidence >= Self.syncConfidence ? "already-right" : "unsure"),
                                                "offset_s": fit.offset, "confidence": fit.confidence, "windows": windows,
                                                "took_s": Date().timeIntervalSince(asked)])
+                if self.subsHeld {
+                    // the first measure is in, whatever it says: line up, then show
+                    if let shift = fit.shift {
+                        self.autoOffset = shift
+                        self.applyDelay()
+                    }
+                    self.hold(false, why: fit.shift != nil ? "shifted" : "measured")
+                }
                 if let shift = fit.shift {
                     self.autoOffset = shift
                     self.syncedFor = torrent

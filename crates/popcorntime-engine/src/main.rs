@@ -80,6 +80,9 @@ struct MovieSourcesArgs {
   imdb_code: String,
   title: Option<String>,
   year: Option<u32>,
+  /// wait for the slow sources too (the first answer was thin)
+  #[serde(default)]
+  patient: bool,
 }
 
 #[derive(Deserialize)]
@@ -89,6 +92,9 @@ struct EpisodeArgs {
   show: String,
   season: u32,
   episode: u32,
+  /// wait for the slow sources too (the first answer was thin)
+  #[serde(default)]
+  patient: bool,
 }
 
 #[derive(Deserialize)]
@@ -286,7 +292,10 @@ async fn dispatch(app: &App, cmd: &str, a: Value) -> Result<Value> {
     // ---- torrent sources
     "movie_sources" => {
       let a: MovieSourcesArgs = arg(a)?;
-      out(popcorntime_yts_client::extra_sources(&a.imdb_code, a.title.as_deref(), a.year).await?)
+      out(
+        popcorntime_yts_client::extra_sources(&a.imdb_code, a.title.as_deref(), a.year, a.patient)
+          .await?,
+      )
     }
     "episode_sources" => {
       let a: EpisodeArgs = arg(a)?;
@@ -296,6 +305,7 @@ async fn dispatch(app: &App, cmd: &str, a: Value) -> Result<Value> {
           &a.show,
           a.season,
           a.episode,
+          a.patient,
         )
         .await?,
       )

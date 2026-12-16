@@ -195,12 +195,13 @@ public extension EngineClient {
         try await call("magnet_url", ["hash": hash, "name": name])
     }
 
-    func movieSources(imdb: String, title: String, year: Int) async throws -> [ExtraTorrent] {
-        try await call("movie_sources", ["imdb_code": imdb, "title": title, "year": year])
+    /// `patient`: wait for the slow sites too (up to 8 s instead of 2.5 s).
+    func movieSources(imdb: String, title: String, year: Int, patient: Bool = false) async throws -> [ExtraTorrent] {
+        try await call("movie_sources", ["imdb_code": imdb, "title": title, "year": year, "patient": patient])
     }
 
-    func episodeSources(imdb: String, show: String, season: Int, episode: Int) async throws -> [ExtraTorrent] {
-        try await call("episode_sources", ["imdb_code": imdb, "show": show, "season": season, "episode": episode])
+    func episodeSources(imdb: String, show: String, season: Int, episode: Int, patient: Bool = false) async throws -> [ExtraTorrent] {
+        try await call("episode_sources", ["imdb_code": imdb, "show": show, "season": season, "episode": episode, "patient": patient])
     }
 
     func health(_ hashes: [String]) async throws -> [TorrentHealth] {

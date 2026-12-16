@@ -342,12 +342,28 @@ final class AppModel {
         return { try await engine.health($0) }
     }
 
+    /// A thin first answer — nothing playable with ten live seeds — usually
+    /// means the engine answered before its slower sites did (it stops waiting
+    /// at 2.5 s once anything is in). Ask once more, this time waiting for them.
+    private func secondLook(_ ranked: [Candidate], episode ref: EpisodeRef? = nil, title: String,
+                            again: () async -> [Candidate]) async -> [Candidate] {
+        guard Pick.isThin(ranked) else { return ranked }
+        let asked = Date()
+        let more = await again()
+        let all = Pick.merged(ranked, more)
+        let better = all.count > ranked.count ? await Pick.rankLive(all, episode: ref, check: checkHealth()) : ranked
+        AppLog.write("sources-second-look", ["title": title, "had": ranked.count, "best_seeds": ranked.first?.seeds ?? 0,
+                                               "now": better.count, "best_now": better.first?.seeds ?? 0,
+                                               "took_s": Date().timeIntervalSince(asked)])
+        return better
+    }
+
     /// The best torrent for a film right now, plus two reserves.
     func request(movie: YtsMovie, ranked: [Candidate]? = nil, extras: [ExtraTorrent]? = nil) async throws -> PlayRequest {
         if let kept = keptSource(LibraryState.movieKey(movie.imdbCode)) {
             return request(movie: movie, sources: [kept])
         }
-        let list: [Candidate]
+        var list: [Candidate]
         if let ranked {
             list = ranked
         } else {
@@ -356,6 +372,11 @@ final class AppModel {
                 more = try? await engine.movieSources(imdb: movie.imdbCode, title: movie.title, year: movie.year)
             }
             list = await Pick.rankLive(candidates(movie: movie, extras: more ?? []), check: checkHealth())
+        }
+        list = await secondLook(list, title: LibraryState.movieKey(movie.imdbCode)) {
+            guard !movie.imdbCode.isEmpty else { return [] }
+            let again = (try? await self.engine.movieSources(imdb: movie.imdbCode, title: movie.title, year: movie.year, patient: true)) ?? []
+            return self.candidates(movie: movie, extras: again)
         }
         let engine = engine
         let sources = await Pick.playSources(list) { try await engine.magnet(hash: $0, name: $1) }
@@ -380,7 +401,10 @@ final class AppModel {
         let ref = EpisodeRef(season: ep.season, episode: ep.episode)
         let found = try await engine.episodeSources(imdb: show.id, show: show.name, season: ep.season, episode: ep.episode)
         // published seed counts can be days old: ask the trackers (~1 s)
-        let ranked = await Pick.rankLive(found.map(Candidate.init), episode: ref, check: checkHealth())
+        let first = await Pick.rankLive(found.map(Candidate.init), episode: ref, check: checkHealth())
+        let ranked = await secondLook(first, episode: ref, title: key) {
+            ((try? await self.engine.episodeSources(imdb: show.id, show: show.name, season: ep.season, episode: ep.episode, patient: true)) ?? []).map(Candidate.init)
+        }
         let engine = engine
         let sources = await Pick.playSources(ranked, episode: ref) { try await engine.magnet(hash: $0, name: $1) }
         guard !sources.isEmpty else { throw EngineError("Sem fontes com seeds para \(ref.tag).") }

@@ -35,6 +35,25 @@ public enum Vtt {
         return cues
     }
 
+    /// How a subtitle that recaps earlier episodes begins ("Anteriormente em Westworld...").
+    static let recapOpeners = ["anteriormente", "previously on", "previously in", "nos episódios anteriores",
+                               "no episódio anterior", "nos capítulos anteriores", "en episodios anteriores",
+                               "en capítulos anteriores", "précédemment", "last time on",
+                               "negli episodi precedenti", "zuvor bei", "was bisher geschah"]
+
+    /// The subtitle opens with a recap. A release cut without it then runs a
+    /// recap's length (a minute or more) ahead of every line, so until the
+    /// sync has measured the file these lines cannot be trusted.
+    public static func opensWithRecap(_ cues: [Cue]) -> Bool {
+        let lead = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "-–—♪#[]("))
+        return cues.prefix(3).contains { cue in
+            guard cue.start < 90 else { return false }
+            let plain = cue.text.replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+                .lowercased().trimmingCharacters(in: lead)
+            return recapOpeners.contains { plain.hasPrefix($0) }
+        }
+    }
+
     /// SRT → WebVTT, for a subtitle file dropped onto the player.
     public static func fromSrt(_ srt: String) -> String {
         var body = srt

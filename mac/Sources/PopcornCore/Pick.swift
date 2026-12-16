@@ -79,6 +79,20 @@ public enum Pick {
     public static let liveCheckSeconds: Double = 3
     /// Spare sources the player can switch to when the first one is slow.
     public static let reserves = 2
+    /// Under this many seeds a source is a gamble. When none of the sources
+    /// that would be played (the best and its reserves) reaches it, the sites
+    /// are asked once more, patiently, before settling.
+    public static let thinSeeds = 10
+
+    public static func isThin(_ ranked: [Candidate]) -> Bool {
+        ranked.prefix(1 + reserves).allSatisfy { $0.seeds < thinSeeds }
+    }
+
+    /// Two answers as one list, each torrent once (the first answer's entry stays).
+    public static func merged(_ first: [Candidate], _ more: [Candidate]) -> [Candidate] {
+        var seen = Set(first.map { $0.hash.lowercased() })
+        return first + more.filter { seen.insert($0.hash.lowercased()).inserted }
+    }
 
     static func matches(_ pattern: String, _ text: String) -> Bool {
         text.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil

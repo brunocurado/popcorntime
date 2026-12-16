@@ -597,6 +597,20 @@ pub fn episode_tag(season: u32, episode: u32) -> String {
 /// bad day used to hold Play for its whole 12 s timeout.
 pub const SOFT_DEADLINE: Duration = Duration::from_millis(2500);
 
+/// A patient ask: the first answer was thin (a handful of seeds), so this
+/// time the slow sources are worth waiting for. Seen on 16-Dec-2026: Torrentio
+/// took a little over 2.5 s on a cold start, the answer went out with three
+/// 3-6 seed torrents and the 60-seed one arrived only three minutes later.
+pub const PATIENT_DEADLINE: Duration = Duration::from_secs(8);
+
+fn deadline(patient: bool) -> Duration {
+  if patient {
+    PATIENT_DEADLINE
+  } else {
+    SOFT_DEADLINE
+  }
+}
+
 type SourceFuture<'a> =
   std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<ExtraTorrent>>> + Send + 'a>>;
 
@@ -658,6 +672,7 @@ pub async fn extra_sources(
   imdb: &str,
   title: Option<&str>,
   year: Option<u32>,
+  patient: bool,
 ) -> Result<Vec<ExtraTorrent>> {
   normalize_imdb(imdb)?;
   let kat_query = title.filter(|t| !t.trim().is_empty()).map(|t| match year {
@@ -699,7 +714,7 @@ pub async fn extra_sources(
       ("knaben", Box::pin(async { filtered(knaben.await) })),
       ("torrentz", Box::pin(async { filtered(torrentz.await) })),
     ],
-    SOFT_DEADLINE,
+    deadline(patient),
   )
   .await;
   Ok(merge(found))
@@ -712,6 +727,7 @@ pub async fn episode_sources(
   show: &str,
   season: u32,
   episode: u32,
+  patient: bool,
 ) -> Result<Vec<ExtraTorrent>> {
   normalize_imdb(imdb)?;
   let tag = episode_tag(season, episode);
@@ -754,7 +770,7 @@ pub async fn episode_sources(
       ("knaben", Box::pin(async { keep(knaben.await) })),
       ("torrentz", Box::pin(async { keep(torrentz.await) })),
     ],
-    SOFT_DEADLINE,
+    deadline(patient),
   )
   .await;
   Ok(merge(found))
@@ -822,6 +838,27 @@ mod tests {
     .await;
     assert_eq!(got.len(), 3);
     assert_eq!(merge(got).len(), 1);
+  }
+
+  #[tokio::test]
+  async fn a_patient_ask_waits_for_the_slow_source() {
+    let got = gather_with(
+      vec![
+        ("fast", Box::pin(async { Ok(vec![one("a")]) })),
+        (
+          "slow",
+          Box::pin(async {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            Ok(vec![one("b")])
+          }),
+        ),
+      ],
+      deadline(true),
+    )
+    .await;
+    assert_eq!(got.len(), 2);
+    assert_eq!(merge(got).len(), 2);
+    assert!(deadline(true) > deadline(false));
   }
 
   #[test]
@@ -1017,7 +1054,7 @@ mod tests {
   #[tokio::test]
   #[ignore = "hits the live network"]
   async fn live_knaben_and_torrentz_find_westworld() {
-    let all = episode_sources("tt0475784", "Westworld", 1, 2)
+    let all = episode_sources("tt0475784", "Westworld", 1, 2, false)
       .await
       .unwrap();
     assert!(all.iter().any(|t| t.source.starts_with("Knaben")));
@@ -1028,7 +1065,7 @@ mod tests {
   #[tokio::test]
   #[ignore = "hits the live network"]
   async fn live_extra_sources_return_torrents() {
-    let all = extra_sources("tt0133093", Some("The Matrix"), Some(1999))
+    let all = extra_sources("tt0133093", Some("The Matrix"), Some(1999), false)
       .await
       .unwrap();
     assert!(all.iter().any(|t| t.source.starts_with("Torrentio")));
@@ -1039,7 +1076,7 @@ mod tests {
   #[tokio::test]
   #[ignore = "hits the live network"]
   async fn live_episode_sources_carry_file_hints() {
-    let all = episode_sources("tt0903747", "Breaking Bad", 1, 2)
+    let all = episode_sources("tt0903747", "Breaking Bad", 1, 2, false)
       .await
       .unwrap();
     assert!(all.len() > 10);

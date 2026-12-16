@@ -593,3 +593,46 @@ private func entry(_ key: String = "movie:tt1", kind: WatchKind = .movie, imdb: 
         #expect(EpisodeDate.ms("em breve") == nil)
     }
 }
+
+// MARK: - a thin first answer, and subtitles that open with a recap (16-Dec-2026)
+
+@Suite struct SecondLookTests {
+    @Test func noPlayableSourceWithTenSeedsIsWorthASecondLook() {
+        // what the evening of 16-Dec got first: 4, 3 and 6 seeds
+        #expect(Pick.isThin([c(seeds: 4), c(seeds: 3), c(seeds: 6)]))
+        #expect(Pick.isThin([]))
+        #expect(!Pick.isThin([c(seeds: 4), c(seeds: 60)]))
+        #expect(!Pick.isThin([c(seeds: 60), c(seeds: 3)]))
+        // a healthy one too far down to be played does not count
+        #expect(Pick.isThin([c(seeds: 4), c(seeds: 3), c(seeds: 6), c(seeds: 60)]))
+    }
+
+    @Test func twoAnswersBecomeOneListWithEachTorrentOnce() {
+        let got = Pick.merged([c("AAA", seeds: 4), c("bbb", seeds: 3)], [c("aaa", seeds: 99), c("ccc", seeds: 60)])
+        #expect(got.map(\.hash) == ["AAA", "bbb", "ccc"])
+        #expect(got[0].seeds == 4)
+    }
+}
+
+@Suite struct RecapTests {
+    private func cues(_ lines: [(Double, String)]) -> [Cue] {
+        lines.map { Cue(start: $0.0, end: $0.0 + 2, text: $0.1) }
+    }
+
+    @Test func aSubtitleThatOpensWithARecapIsRecognised() {
+        // the first lines of the subtitles the app kept for Westworld S02E03 and S02E05
+        #expect(Vtt.opensWithRecap(cues([(0.003, "<i>Anteriormente em Westworld...</i>"), (3.208, "Ficaste à minha espera, papá?")])))
+        #expect(Vtt.opensWithRecap(cues([(0.461, "<i>Anteriormente em Westworld...</i>"), (11.102, "Com tantos bancos e comboios aqui\ne escolhes roubar-nos?")])))
+        #expect(Vtt.opensWithRecap(cues([(1, "- Previously on Westworld..."), (4, "Bring her back online.")])))
+        #expect(Vtt.opensWithRecap(cues([(2, "Legendas: alguém"), (5, "Nos episódios anteriores...")])))
+    }
+
+    @Test func ordinaryOpeningLinesAreNot() {
+        // S02E04 as kept: the file's own lines, the first one four minutes in
+        #expect(!Vtt.opensWithRecap(cues([(252.084, "<i>Tem uma visita, Sr. Delos.</i>"), (253.554, "<i>Posso mandá-lo entrar?</i>")])))
+        // the word inside a line, or a recap line far into the film, is not an opening recap
+        #expect(!Vtt.opensWithRecap(cues([(3, "Como eu disse anteriormente, não."), (6, "Está bem.")])))
+        #expect(!Vtt.opensWithRecap(cues([(300, "Anteriormente em Westworld...")])))
+        #expect(!Vtt.opensWithRecap([]))
+    }
+}
