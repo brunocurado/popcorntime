@@ -107,6 +107,13 @@ Primeira noite com registo próprio (`app.2026-12-15.log`), Westworld S02E03:
   - Correção (`Pick.aheadOrder`, com teste): o adiantamento usa a melhor fonte que seja outro torrent e põe-na em primeiro para quando chegar a vez. Dois ficheiros no mesmo torrent (o mais limpo) fica por fazer: mexe no `ltstream.py`, no motor e na limpeza da cache, que apaga por torrent.
   - Por provar em uso real: só acontece com um episódio inteiro em disco. Ver `fetch-ahead … label=` no registo da próxima noite.
 
+## O episódio 5 visto pelo registo da app (16-Dez, 15:59–)
+- **Provado em uso real:** o acerto de legendas com resumo (`subtitle-sync result=shifted offset_s=-89.24 confidence=5.49`) e a troca de fonte (`leave-source` três vezes, depois uma procura nova).
+- **Dois defeitos novos, corrigidos em `db7251e` (construído em `mac/dist`, POR INSTALAR: o Bruno estava a ver o episódio):**
+  1. As legendas mostraram o texto do resumo durante os 95 s que o acerto demorou. Agora, uma legenda que abre com «Anteriormente em…» (`Vtt.opensWithRecap`) fica escondida até à primeira medida, com teto de 180 s (`subtitle-hold` / `subtitle-show` no registo).
+  2. O Play demorou 3 min 14 s: o motor respondeu aos 2,5 s só com três torrents de 3 a 6 seeds, porque o Torrentio chegou logo a seguir. Agora, se nenhuma das fontes a tocar tem 10 seeds ao vivo (`Pick.isThin`), a app pergunta outra vez com `patient: true` (o motor espera até 8 s) e volta a ordenar (`sources-second-look` no registo).
+- **Provado só em testes** (57 Swift em 11 suites; `popcorntime-yts-client` 23): falta correr `mac/tools/autoteste.sh episode tt0475784 Westworld 2 6 30` com `PT_SUBS=1` e `tools/auditoria/prova_app.py all` com a app do Bruno fechada, e depois instalar (`mac/build.sh --install`). Push por fazer (só com «avança»).
+
 ## Por fazer / por provar
 Estado a 15-Dez, 22:55: instalada a `02eb950`; o branch `nativo-swiftui` está no fork (`origin`) até ao último commit. Nada a meio.
 1. **Por provar em uso real** (passaram em teste ou no enxame local, `tools/auditoria/prova_app.py all`): o acerto de legendas com resumo no episódio 5 visto pelo Bruno (medido no ficheiro real, falta a noite dele: `subtitle-sync result=shifted offset_s≈-89`); o adiantamento a partir de outro torrent quando toca um pack (`fetch-ahead … label=`); a troca de fonte quando os seeds secam (`leave-source`); a prateleira «Episódios novos» com um episódio verdadeiro.
